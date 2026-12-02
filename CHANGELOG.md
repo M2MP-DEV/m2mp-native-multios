@@ -5,10 +5,6 @@ The format follows [Keep a Changelog](https://keepachangelog.com/), and the proj
 
 ## [Unreleased]
 
-### Fixed
-- CI: the client job on Linux installs the X11, Wayland and sound development files SDL3 needs.
-- CI: the server job installs MariaDB on Linux; the stackctl database test skips cleanly when no MariaDB install-db is found (a MySQL server alone is not enough).
-
 ## [0.1.0] - 2026-12-02
 
 Pre-release. Built and tested on macOS; Linux and Windows are partly verified, see the status table in `README.md`.
@@ -22,3 +18,7 @@ Pre-release. Built and tested on macOS; Linux and Windows are partly verified, s
 - Integration guides `docs/integrate-server.md` and `docs/integrate-client.md`.
 - `tests/build_client.sh` (client side against the pinned free libraries) and `tools/check_tree.py` (release check: no proprietary SDK files, no binaries, licence lines, pinned dependencies).
 - CI (`.github/workflows/ci.yml`): server side on Linux and macOS, reference scripts on Windows, client side on macOS and the tree check as required jobs; server core on Windows and client side on Linux and Windows as visible, non-blocking jobs.
+
+### Fixed
+- CI: the client job on Linux installs the X11, Wayland and sound development files SDL3 needs.
+- CI: the server job installs MariaDB on Linux; the stackctl database test skips cleanly when no MariaDB install-db is found (a MySQL server alone is not enough).
