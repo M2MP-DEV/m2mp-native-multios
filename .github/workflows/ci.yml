@@ -3,9 +3,9 @@ on:
   push:
   pull_request:
 jobs:
-  # Linux and macOS: everything in tests/run_all.sh (stackctl, reference scripts, server core with and without the
-  # engine aliases and its self test), then the offline tests of client-native (Windows compatibility layer).
-  unix:
+  # Server side, required. Linux and macOS: tests/run_all.sh (stackctl, reference scripts, tree check, server core
+  # with and without the engine aliases and its self test).
+  server:
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -17,12 +17,9 @@ jobs:
         with:
           python-version: "3.12"
       - run: bash tests/run_all.sh
-      - run: cmake -S client-native -B build/client -DM2N_PLATFORM_SDL3=OFF
-      - run: cmake --build build/client
-      - run: ctest --test-dir build/client --output-on-failure
-  # Windows: the reference scripts (fetch_base, prepare_source, scan_source). The server core has no Windows backend
-  # yet and stackctl supervises POSIX processes; both are left out here. patch comes with Git for Windows.
-  windows:
+  # Windows: the reference scripts and the tree check (stackctl supervises POSIX processes and is not supported
+  # there). patch comes with Git for Windows.
+  server-windows:
     runs-on: windows-latest
     steps:
       - run: git config --global core.autocrlf false
@@ -33,6 +30,42 @@ jobs:
       - run: Add-Content -Path $env:GITHUB_PATH -Value "$env:ProgramFiles\Git\usr\bin"
       - run: python -m unittest discover -v -s tests/python -p test_reference.py
       - run: python -m unittest discover -v -s tests/python -p test_scan_source.py
+      - run: python -m unittest discover -v -s tests/python -p test_check_tree.py
+  # The server core has no Windows backend yet (WSAPoll); shown, not required.
+  server-core-windows:
+    runs-on: windows-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v5
+      - run: cmake -S server-native/core -B build/core
+      - run: cmake --build build/core --config Release
+      - run: ctest --test-dir build/core -C Release --output-on-failure
+  # Client side: render layer and sound engine against the pinned free libraries, offline tests. Required on macOS;
+  # on Linux and Windows shown, not required, while those systems are not verified.
+  client-macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - run: bash tests/build_client.sh
+  client:
+    runs-on: ${{ matrix.os }}
+    continue-on-error: true
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    env:
+      PYTHON: python
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - shell: bash
+        run: bash tests/build_client.sh
   check:
     runs-on: ubuntu-latest
     steps:
@@ -40,5 +73,6 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
-      - run: python -m compileall -q tools server-native/stack/m2native_stack tests/python
+      - run: python -I tools/check_tree.py
+      - run: python -m compileall -q tools server-native/stack/m2native_stack tests/python client-native/render/shaders
       - run: for f in $(git ls-files '*.sh'); do bash -n "$f" || exit 1; done
