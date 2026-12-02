@@ -5,6 +5,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/), and the proj
 
 ## [Unreleased]
 
+### Fixed
+- CI: the server job installs MariaDB on Linux; the stackctl database test skips cleanly when no MariaDB install-db is found (a MySQL server alone is not enough).
+
 ## [0.1.0] - 2026-12-02
 
 Pre-release. Built and tested on macOS; Linux and Windows are partly verified, see the status table in `README.md`.

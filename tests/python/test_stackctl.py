@@ -17,7 +17,7 @@ STACKCTL = os.path.join(STACK_DIR, "stackctl")
 sys.path.insert(0, STACK_DIR)
 
 from m2native_stack import config as cfg  # noqa: E402
-from m2native_stack.database import DatabaseError, find_binary, SERVER_NAMES  # noqa: E402
+from m2native_stack.database import DatabaseError, find_binary, INSTALL_NAMES, SERVER_NAMES  # noqa: E402
 from m2native_stack.templates import TemplateError, render_service  # noqa: E402
 from m2native_stack.logs import RotatingLog, tail  # noqa: E402
 
@@ -353,14 +353,16 @@ class DatabaseImportTests(unittest.TestCase):
 
 
 def mariadb_available():
+    """A server and its install-db script (MySQL 8 has the server but no install-db)."""
     try:
         find_binary(SERVER_NAMES)
+        find_binary(INSTALL_NAMES)
         return True
     except DatabaseError:
         return False
 
 
-@unittest.skipUnless(mariadb_available(), "no MariaDB on this machine")
+@unittest.skipUnless(mariadb_available(), "no MariaDB server with mariadb-install-db on this machine")
 class DatabaseTests(unittest.TestCase):
     def test_private_instance_dump_and_import(self):
         d = tempfile.mkdtemp()

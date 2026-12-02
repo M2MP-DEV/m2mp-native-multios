@@ -16,6 +16,9 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
+      # the private instance test of stackctl needs MariaDB; the Ubuntu image only carries MySQL
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y mariadb-server
       - run: bash tests/run_all.sh
   # Windows: the reference scripts and the tree check (stackctl supervises POSIX processes and is not supported
   # there). patch comes with Git for Windows.
