@@ -1,0 +1,3 @@
+# glue file (below reference/2.2.16/glue)	target (below the server folder)
+libsql/Semaphore.h	libsql/Semaphore.h
+libsql/Semaphore.cpp	libsql/Semaphore.cpp

@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SPDX-License-Identifier: MIT -->
+<!-- launchd agent: starts a stack at login. Copy to ~/Library/LaunchAgents/, replace the two paths, then:
+       launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/org.m2native.stack.plist -->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>org.m2native.stack</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/path/to/server-native/stack/stackctl</string>
+    <string>-c</string>
+    <string>/path/to/stack.toml</string>
+    <string>start</string>
+  </array>
+  <key>RunAtLoad</key><true/>
+</dict>
+</plist>

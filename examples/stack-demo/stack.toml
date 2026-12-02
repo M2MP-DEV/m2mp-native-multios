@@ -1,0 +1,31 @@
+# SPDX-License-Identifier: MIT
+# Two small example services; stackctl needs no game files for it. With a MariaDB on the machine, set
+# [database] enabled = true to see the private instance too.
+
+[stack]
+name = "demo"
+dir = "state"
+
+[database]
+enabled = false
+port = 13306
+
+# The echo service gets its port from a template: stackctl renders templates/echo.conf.in to
+# state/work/echo/echo.conf before every start, and the service reads it.
+[service.echo]
+command = ["python3", "../../../service.py", "echo", "--config", "echo.conf"]
+cwd = "state/work/echo"
+port = 7001
+vars = { greeting = "hello" }
+restart = "on-failure"
+stop_timeout = 5
+
+[[service.echo.template]]
+src = "templates/echo.conf.in"
+dst = "echo.conf"
+
+[service.clock]
+command = ["python3", "service.py", "clock"]
+depends_on = ["echo"]
+restart = "on-failure"
+stop_timeout = 5

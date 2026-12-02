@@ -1,0 +1,35 @@
+--- a/libthecore/include/stdafx.h
++++ b/libthecore/include/stdafx.h
+@@ -116,3 +116,4 @@
+  * platforms with neither kqueue nor epoll. */
+-#if !defined(__FreeBSD__) && !defined(__linux__)
++#include <m2native/platform_switch.h>
++#if !defined(M2_POLL_KQUEUE) && !defined(M2_POLL_EPOLL)
+ #define __USE_SELECT__
+@@ -150,3 +151,3 @@
+ 
+-#ifdef __FreeBSD__
++#ifdef M2_POLL_KQUEUE
+ #include <sys/event.h>
+--- a/libthecore/include/signal.h
++++ b/libthecore/include/signal.h
+@@ -9,2 +9,5 @@
+ #endif
++#if defined(__APPLE__) && !defined(_USER_SIGNAL_H)
++#include_next <signal.h>
++#endif
+ 
+--- a/libsql/AsyncSQL.h
++++ b/libsql/AsyncSQL.h
+@@ -10,3 +10,3 @@
+ #include <map>
+-#include <mysql/mysql.h>
++#include <m2native/mysql_compat.h>
+ #include <mysql/errmsg.h>
+--- a/db/src/DBManager.h
++++ b/db/src/DBManager.h
+@@ -4,3 +4,3 @@
+ 
+-#include <mysql/mysql.h>
++#include <m2native/mysql_compat.h>
+ 

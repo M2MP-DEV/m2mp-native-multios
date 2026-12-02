@@ -1,0 +1,17 @@
+M2MP – Native MultiOS
+Copyright (c) 2026 M2MP and contributors
+
+This product is released under the MIT licence (see LICENSE).
+
+This project is independent. It is not affiliated with or endorsed by the owners of Metin2, and it contains no source code,
+data or assets of Metin2 or of any server or client derived from it, with one exception: the patches in
+reference/2.2.16 quote single lines of the public 2.2.16 tree (MIT licence, TieruYT) as context and as the lines they
+replace. That tree itself is not included; fetch_base.py downloads it from its public source. Its MIT licence applies to
+those lines; the text is the file LICENSE at the base commit listed in reference/2.2.16/base.tsv.
+
+Third-party components bundled in this release: none. tools/fetch_deps.py downloads the free libraries listed in
+third_party/deps.tsv from their original sources; each keeps its own licence (named in that file).
+third_party/patches/OpenGr2ndma.patch holds changes to OpenGr2ndma (https://github.com/cemreefe/OpenGr2ndma) and, like
+OpenGr2ndma itself, is under the Mozilla Public License 2.0 (https://mozilla.org/MPL/2.0/); it quotes lines of
+OpenGr2ndma as context.
+Components that this project can be used with are installed separately and keep their own licences (for example MariaDB, GPL-2.0).

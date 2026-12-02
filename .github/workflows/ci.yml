@@ -1,0 +1,44 @@
+name: ci
+on:
+  push:
+  pull_request:
+jobs:
+  # Linux and macOS: everything in tests/run_all.sh (stackctl, reference scripts, server core with and without the
+  # engine aliases and its self test), then the offline tests of client-native (Windows compatibility layer).
+  unix:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - run: bash tests/run_all.sh
+      - run: cmake -S client-native -B build/client -DM2N_PLATFORM_SDL3=OFF
+      - run: cmake --build build/client
+      - run: ctest --test-dir build/client --output-on-failure
+  # Windows: the reference scripts (fetch_base, prepare_source, scan_source). The server core has no Windows backend
+  # yet and stackctl supervises POSIX processes; both are left out here. patch comes with Git for Windows.
+  windows:
+    runs-on: windows-latest
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - run: Add-Content -Path $env:GITHUB_PATH -Value "$env:ProgramFiles\Git\usr\bin"
+      - run: python -m unittest discover -v -s tests/python -p test_reference.py
+      - run: python -m unittest discover -v -s tests/python -p test_scan_source.py
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - run: python -m compileall -q tools server-native/stack/m2native_stack tests/python
+      - run: for f in $(git ls-files '*.sh'); do bash -n "$f" || exit 1; done

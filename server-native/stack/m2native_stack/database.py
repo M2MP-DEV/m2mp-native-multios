@@ -1,0 +1,209 @@
+# SPDX-License-Identifier: MIT
+"""A private MariaDB of the stack: its folders, configuration, first start, password, dump and import.
+
+The instance listens on 127.0.0.1 and a socket in the instance folder only. The root password is made at the first
+start, kept in secrets/root.cnf (mode 600) and never printed or put on a command line.
+"""
+import gzip
+import os
+import re
+import secrets
+import shutil
+import subprocess
+import sys
+
+from .config import Service
+from .procs import wait_until
+
+SERVER_NAMES = ("mariadbd", "mysqld")
+INSTALL_NAMES = ("mariadb-install-db", "mysql_install_db")
+CLIENT_NAMES = ("mariadb", "mysql")
+DUMP_NAMES = ("mariadb-dump", "mysqldump")
+
+
+class DatabaseError(Exception):
+    pass
+
+
+def _search_dirs(basedir):
+    dirs = []
+    for base in (basedir, os.environ.get("M2NATIVE_MARIADB_BASEDIR", "")):
+        if base:
+            dirs += [os.path.join(base, "bin"), os.path.join(base, "scripts"), os.path.join(base, "sbin")]
+    dirs += [d for d in os.environ.get("PATH", "").split(os.pathsep) if d]
+    return dirs
+
+
+def find_binary(names, basedir=""):
+    for directory in _search_dirs(basedir):
+        for name in names:
+            path = os.path.join(directory, name)
+            if os.path.isfile(path) and os.access(path, os.X_OK):
+                return path
+    raise DatabaseError(f"cannot find {' or '.join(names)}; set database.basedir or M2NATIVE_MARIADB_BASEDIR")
+
+
+class Database:
+    def __init__(self, stack):
+        self.stack = stack
+        self.settings = stack.database
+        self.data = stack.path("db", "data")
+        self.config = stack.path("db", "my.cnf")
+        self.socket = stack.path("run", "mariadb.sock")
+        self.password_file = stack.path("secrets", "root.cnf")
+
+    # -- configuration -------------------------------------------------------------------------------------------
+    def server_path(self):
+        return find_binary(SERVER_NAMES, self.settings.basedir)
+
+    def basedir(self):
+        if self.settings.basedir:
+            return os.path.abspath(self.settings.basedir)
+        return os.path.dirname(os.path.dirname(os.path.realpath(self.server_path())))
+
+    def write_config(self):
+        os.makedirs(os.path.dirname(self.config), exist_ok=True)
+        os.makedirs(os.path.dirname(self.socket), exist_ok=True)
+        lines = ["[mysqld]", f"basedir={self.basedir()}", f"datadir={self.data}", f"port={self.settings.port}",
+                 "bind-address=127.0.0.1", f"socket={self.socket}",
+                 f"pid-file={self.stack.path('run', 'mariadbd.pid')}", "skip-name-resolve",
+                 "character-set-server=utf8mb4", "collation-server=utf8mb4_general_ci"]
+        lines += self.settings.options
+        with open(self.config, "w") as f:
+            f.write("\n".join(lines) + "\n")
+
+    def service(self):
+        """The database as a service of the stack: the same runner, log and stop rules as the others."""
+        return Service(name="db", command=[self.server_path(), f"--defaults-file={self.config}"], cwd=self.stack.root,
+                       restart="never", stop_timeout=60)
+
+    # -- clients -------------------------------------------------------------------------------------------------
+    def _client_args(self, program):
+        args = [program]
+        if os.path.exists(self.password_file):
+            args.append(f"--defaults-extra-file={self.password_file}")
+        else:
+            args += ["--user=root", f"--socket={self.socket}"]
+        return args
+
+    def is_ready(self):
+        try:
+            client = find_binary(CLIENT_NAMES, self.settings.basedir)
+        except DatabaseError:
+            return False
+        result = subprocess.run(self._client_args(client) + ["--protocol=socket", "--connect-timeout=2", "-e", "SELECT 1"],
+                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return result.returncode == 0
+
+    def wait_ready(self, seconds=60):
+        return wait_until(self.is_ready, seconds, step=0.5)
+
+    def initialised(self):
+        return os.path.isdir(os.path.join(self.data, "mysql"))
+
+    # -- first start ---------------------------------------------------------------------------------------------
+    def install(self, log):
+        """Creates the data folder; the root account has no password until set_password()."""
+        if self.initialised():
+            return False
+        self.write_config()
+        os.makedirs(self.data, exist_ok=True)
+        installer = find_binary(INSTALL_NAMES, self.settings.basedir)
+        result = subprocess.run([installer, f"--defaults-file={self.config}", f"--basedir={self.basedir()}",
+                                 f"--datadir={self.data}", "--auth-root-authentication-method=normal", "--skip-test-db"],
+                                cwd=self.stack.root, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        log.write(result.stdout)
+        if result.returncode != 0:
+            shutil.rmtree(self.data, ignore_errors=True)
+            raise DatabaseError(f"{os.path.basename(installer)} failed (see the log of the database)")
+        return True
+
+    def set_password(self):
+        """Gives root a new password, kept in the secrets file; the password goes through stdin only."""
+        password = secrets.token_urlsafe(24)
+        client = find_binary(CLIENT_NAMES, self.settings.basedir)
+        statement = f"ALTER USER 'root'@'localhost' IDENTIFIED BY '{password}'; FLUSH PRIVILEGES;\n"
+        result = subprocess.run([client, "--user=root", f"--socket={self.socket}", "--protocol=socket"], input=statement.encode(),
+                                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        if result.returncode != 0:
+            raise DatabaseError("cannot set the root password: " + result.stderr.decode("utf-8", "replace").strip())
+        os.makedirs(os.path.dirname(self.password_file), exist_ok=True)
+        descriptor = os.open(self.password_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(descriptor, "w") as f:
+            f.write(f"[client]\nuser=root\npassword={password}\nsocket={self.socket}\n")
+        os.chmod(self.password_file, 0o600)
+
+    # -- dump and import -----------------------------------------------------------------------------------------
+    def dump(self, target):
+        dumper = find_binary(DUMP_NAMES, self.settings.basedir)
+        command = [dumper, f"--defaults-extra-file={self.password_file}", "--all-databases", "--single-transaction",
+                   "--routines", "--events", "--protocol=socket"]
+        process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        opener = gzip.open if target.endswith(".gz") else open
+        with opener(target, "wb") as out:
+            for chunk in iter(lambda: process.stdout.read(1 << 20), b""):
+                out.write(chunk)
+        error = process.stderr.read().decode("utf-8", "replace").strip()
+        if process.wait() != 0:
+            os.remove(target)
+            raise DatabaseError("the dump failed: " + error)
+
+    def create_database(self, name):
+        client = find_binary(CLIENT_NAMES, self.settings.basedir)
+        statement = f"CREATE DATABASE IF NOT EXISTS `{name}` CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci;\n"
+        result = subprocess.run(self._client_args(client) + ["--protocol=socket"], input=statement.encode(),
+                                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        if result.returncode != 0:
+            raise DatabaseError(f"cannot create database {name}: " + result.stderr.decode("utf-8", "replace").strip())
+
+    def load(self, source, database=None):
+        """Feeds one SQL file (.sql or .sql.gz) to the client; with `database` it is the default database."""
+        client = find_binary(CLIENT_NAMES, self.settings.basedir)
+        opener = gzip.open if source.endswith(".gz") else open
+        extra = [database] if database else []
+        process = subprocess.Popen(self._client_args(client) + ["--protocol=socket"] + extra, stdin=subprocess.PIPE,
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        with opener(source, "rb") as src:
+            try:
+                for chunk in iter(lambda: src.read(1 << 20), b""):
+                    process.stdin.write(chunk)
+            except BrokenPipeError:
+                pass
+        process.stdin.close()
+        error = process.stderr.read().decode("utf-8", "replace").strip()
+        if process.wait() != 0:
+            raise DatabaseError(f"the import of {source} failed: " + error)
+
+    def query(self, statements, database=None):
+        """Runs SQL read from `statements` (bytes) and returns the result rows as tab separated text (bytes), without
+        column names. The SQL travels through the client's stdin only."""
+        client = find_binary(CLIENT_NAMES, self.settings.basedir)
+        extra = [database] if database else []
+        result = subprocess.run(self._client_args(client) + ["--protocol=socket", "-N", "-B"] + extra, input=statements,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        if result.returncode != 0:
+            raise DatabaseError("the statements failed: " + result.stderr.decode("utf-8", "replace").strip())
+        return result.stdout
+
+    def shell(self):
+        client = find_binary(CLIENT_NAMES, self.settings.basedir)
+        return subprocess.call(self._client_args(client) + ["--protocol=socket"])
+
+
+DATABASE_NAME = re.compile(r"^[A-Za-z0-9_]{1,64}$")
+
+
+def collect_sql(paths):
+    """The SQL files behind the arguments: a file stands for itself, a folder for its .sql and .sql.gz files sorted by name."""
+    files = []
+    for path in paths:
+        if os.path.isdir(path):
+            found = sorted(n for n in os.listdir(path) if n.endswith((".sql", ".sql.gz")))
+            if not found:
+                raise DatabaseError(f"{path} holds no .sql or .sql.gz file")
+            files += [os.path.join(path, n) for n in found]
+        elif os.path.isfile(path):
+            files.append(path)
+        else:
+            raise DatabaseError(f"{path} does not exist")
+    return files

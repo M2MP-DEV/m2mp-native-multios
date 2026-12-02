@@ -1,0 +1,927 @@
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -1,10 +1,10 @@
+ cmake_minimum_required(VERSION 3.13)
+ project(OpenGr2ndma VERSION 0.1.0 LANGUAGES C CXX)
+ 
+-set(CMAKE_CXX_STANDARD 11)
++set(CMAKE_CXX_STANDARD 14)                 # aggregate init with default member initializers (MSVC: always >= 14)
+ set(CMAKE_CXX_STANDARD_REQUIRED ON)
+ 
+-option(OPENGR2NDMA_BUILD_TOOLS "Build the gr2info tool" ${PROJECT_IS_TOP_LEVEL})
++option(OPENGR2NDMA_BUILD_TOOLS "Build the gr2info and gr2raw tools" ${PROJECT_IS_TOP_LEVEL})
+ option(OPENGR2NDMA_BUILD_TESTS "Build tests" ${PROJECT_IS_TOP_LEVEL})
+ 
+ add_library(opengr2ndma STATIC src/runtime.cpp src/oodle1.c)
+@@ -17,8 +17,11 @@
+ if(OPENGR2NDMA_BUILD_TOOLS)
+     add_executable(gr2info tools/gr2info.cpp)
+     target_link_libraries(gr2info PRIVATE opengr2ndma)
+-    add_executable(gr2render tools/gr2render.cpp)
+-    target_link_libraries(gr2render PRIVATE opengr2ndma)
++    add_executable(gr2dump tools/gr2dump.cpp)
++    target_link_libraries(gr2dump PRIVATE opengr2ndma)
++    add_executable(gr2raw tools/gr2raw.cpp src/oodle1.c)
++    target_include_directories(gr2raw PRIVATE src)
++    target_compile_features(gr2raw PRIVATE cxx_std_17)
+ endif()
+ 
+ if(OPENGR2NDMA_BUILD_TESTS)
+@@ -26,12 +29,11 @@
+     add_executable(opengr2ndma_tests tests/api_test.cpp)
+     target_link_libraries(opengr2ndma_tests PRIVATE opengr2ndma)
+     add_test(NAME api COMMAND opengr2ndma_tests)
+-    if(OPENGR2NDMA_BUILD_TOOLS)
+-        add_test(NAME example COMMAND gr2render ${CMAKE_CURRENT_SOURCE_DIR}/examples/yarn_worm.gr2
+-                 ${CMAKE_CURRENT_BINARY_DIR}/yarn_worm_ 4 64)
+-    endif()
+     if(DEFINED OPENGR2NDMA_SAMPLE_DIR)
+         add_test(NAME samples COMMAND gr2info --check ${OPENGR2NDMA_SAMPLE_DIR})
++        if(OPENGR2NDMA_BUILD_TOOLS)
++            add_test(NAME samples_raw COMMAND gr2raw --measure ${OPENGR2NDMA_SAMPLE_DIR})
++        endif()
+     endif()
+ endif()
+ 
+--- a/src/runtime.cpp
++++ b/src/runtime.cpp
+@@ -5,7 +5,7 @@
+ // This Source Code Form is subject to the terms of the Mozilla Public
+ // License, v. 2.0. If a copy of the MPL was not distributed with this
+ // file, You can obtain one at https://mozilla.org/MPL/2.0/.
+-#include <granny.h>
++#include "../include/granny.h"  // never the Granny SDK header from another include path
+ #include <cstdarg>
+ #include <cstdio>
+ #include <algorithm>
+@@ -14,7 +14,21 @@
+ #include <cstring>
+ #include <map>
+ #include <string>
++#ifdef _WIN32
++#include <string.h>
++#include <ctype.h>
++#define strcasecmp _stricmp
++static const char* strcasestr(const char* h, const char* n)
++{
++    const size_t len = strlen(n);
++    for (; *h; ++h)
++        if (_strnicmp(h, n, len) == 0)
++            return h;
++    return len ? nullptr : h;
++}
++#else
+ #include <strings.h>
++#endif
+ #include <unordered_map>
+ #include <utility>
+ #include <vector>
+@@ -531,7 +545,31 @@
+     }
+     if (typeSec >= sectorCount || rootSec >= sectorCount) { delete f; return 0; }
+     TDef* rootType = f->Type(f->sectors[typeSec] + typePos);
+-    f->info = (granny_file_info*)f->Object(rootType, f->sectors[rootSec] + rootPos, grt_FileInfo);
++    const uint8_t* rootObj = f->sectors[rootSec] + rootPos;
++    // m2mp: some exporters (WoM2's costume models, type tag 0x70000037) wrap
++    // the file info: root = { UInt32 Sentinel; FileInfo* FileInfo }. Follow
++    // that reference when the root itself has no file info members.
++    if (rootType) {
++        bool hasModels = false;
++        for (const TDef* m = rootType; m->Type != GrannyEndMember; ++m)
++            if (m->Name && !strcmp(m->Name, "Models")) hasModels = true;
++        if (!hasModels) {
++            int offset = 0;
++            for (const TDef* m = rootType; m->Type != GrannyEndMember; ++m) {
++                if (m->Type == GrannyReferenceMember && m->Name && !strcmp(m->Name, "FileInfo") && m->ReferenceType) {
++                    if (const uint8_t* p = f->Ptr(rootObj + offset)) {
++                        rootObj = p;
++                        rootType = m->ReferenceType;
++                    }
++                    break;
++                }
++                TDef one[2] = { *m, {} };
++                one[1].Type = GrannyEndMember;
++                offset += TypeSize(one, f->P);
++            }
++        }
++    }
++    f->info = (granny_file_info*)f->Object(rootType, rootObj, grt_FileInfo);
+     if (!f->info) { delete f; return 0; }
+     return f;
+ }
+@@ -650,45 +688,238 @@
+ }
+ 
+ // Evaluates an old-format (knots + controls) curve at time t into out[dim].
+-bool SampleCurve(const granny_curve2& curve, float t, int dim, float* out)
++struct CurveView { int degree, knotCount, controlCount; const float* knots; const float* controls; };
++
++// Granny 2.11 curve formats (header byte 0). The client data uses all of these.
++enum {
++    kDaK32fC32f = 1, kDaIdentity = 2, kDaConstant32f = 3, kD3Constant32f = 4, kD4Constant32f = 5,
++    kD4nK16uC15u = 8, kD4nK8uC7u = 9, kD3K16uC16u = 10, kD3K8uC8u = 11, kD3I1K16uC16u = 17, kD3I1K8uC8u = 18
++};
++
++// Reference-to-array member of a 2.11 curve: count, data pointer, element type.
++struct ArrayRef { int count = 0; const uint8_t* data = 0; granny_member_type type = GrannyEndMember; };
++
++bool CurveArray(const TDef* t, const uint8_t* o, const char* name, ArrayRef& a)
+ {
+-    if (curve.CurveData.Type != grt_OldCurve || !curve.CurveData.Object) return false;
+-    const granny_old_curve* c = (const granny_old_curve*)curve.CurveData.Object;
+-    int n = c->KnotCount;
+-    if (n <= 0 || c->ControlCount < n * dim || !c->Knots || !c->Controls) return false;
+-    const float* K = c->Knots;
+-    const float* C = c->Controls;
+-    if (n == 1 || t <= K[0]) { memcpy(out, C, dim * 4); return true; }
+-    if (t >= K[n - 1]) { memcpy(out, C + (n - 1) * dim, dim * 4); return true; }
+-    int lo = 0, hi = n - 1;
+-    while (hi - lo > 1) {
+-        int mid = (lo + hi) / 2;
+-        if (K[mid] <= t) lo = mid; else hi = mid;
+-    }
+-    float span = K[hi] - K[lo];
+-    float u = span > 0 ? (t - K[lo]) / span : 0;
+-    if (c->Degree == 0) u = 0;
+-    const float* a = C + lo * dim;
+-    const float* b = C + hi * dim;
+-    if (dim == 4) {
+-        float dot = a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3];
+-        float sb = dot < 0 ? -1.f : 1.f;
+-        for (int i = 0; i < 4; ++i) out[i] = a[i] * (1 - u) + b[i] * sb * u;
+-    } else
+-        for (int i = 0; i < dim; ++i) out[i] = a[i] * (1 - u) + b[i] * u;
+-    return true;
++    int off;
++    const TDef* m = FindMember(t, name, NP, &off);
++    if (!m || m->Type != GrannyReferenceToArrayMember || !m->ReferenceType) return false;
++    memcpy(&a.count, o + off, 4);
++    memcpy(&a.data, o + off + 4, NP);
++    a.type = m->ReferenceType->Type;
++    return a.data != 0 || a.count == 0;
+ }
+ 
+-void SampleTrack(const granny_transform_track& tr, float t, const granny_transform& rest, granny_transform& out)
++template <class T> T CurveScalar(const TDef* t, const uint8_t* o, const char* name, int index = 0)
+ {
+-    out = rest;
++    int off;
++    T v{};
++    if (FindMember(t, name, NP, &off)) memcpy(&v, o + off + index * sizeof(T), sizeof(T));
++    return v;
++}
++
++float ArrayValue(const ArrayRef& a, int i)
++{
++    if (a.type == GrannyUInt16Member) { uint16_t v; memcpy(&v, a.data + 2 * i, 2); return v; }
++    if (a.type == GrannyUInt8Member) return a.data[i];
++    float v; memcpy(&v, a.data + 4 * i, 4); return v;
++}
++
++// Quaternion compression of D4nK16uC15u / D4nK8uC7u: per component a scale and
++// offset picked from this table by 4-bit selectors in ScaleOffsetTableEntries.
++// Entries 0, 2, 4, 6 and 7 measured against the Granny 2.11 SDK on the client
++// data (least-squares fit of its decoded controls); the rest follow the pattern
++// (interval widths 1.41/0.71/0.35/0.18, second half negated).
++const float kQuatScale[16] = { 1.4142135f, 0.70710677f, 0.35355338f, 0.35355338f, 0.35355338f, 0.17677669f,
++                               0.17677669f, 0.17677669f, -1.4142135f, -0.70710677f, -0.35355338f, -0.35355338f,
++                               -0.35355338f, -0.17677669f, -0.17677669f, -0.17677669f };
++const float kQuatOffset[16] = { -0.70710677f, -0.35355338f, -0.53033006f, -0.17677669f, 0.17677669f, -0.17677669f,
++                                -0.088388346f, 0.0f, 0.70710677f, 0.35355338f, 0.53033006f, 0.17677669f,
++                                -0.17677669f, 0.17677669f, 0.088388346f, -0.0f };
++
++// Knots and controls of a curve as floats: the old format directly, the 2.11
++// formats through the file's own type definition (compressed ones decoded into
++// per-thread buffers, valid until the next call on this thread).
++bool GetCurve(const granny_curve2& curve, int dim, CurveView& v)
++{
++    if (!curve.CurveData.Object) return false;
++    if (curve.CurveData.Type == grt_OldCurve) {
++        const granny_old_curve* c = (const granny_old_curve*)curve.CurveData.Object;
++        v = { c->Degree, c->KnotCount, c->ControlCount, c->Knots, c->Controls };
++        return true;
++    }
++    const TDef* t = curve.CurveData.Type;
++    const uint8_t* o = (const uint8_t*)curve.CurveData.Object;
++    // the header (named "CurveDataHeader_<format>") is the first, inline member
++    if (!t || t->Type != GrannyInlineMember) return false;
++    const int format = o[0];
++    v.degree = o[1];
++    thread_local std::vector<float> K, C;
++    K.clear(); C.clear();
++    switch (format) {
++    case kDaK32fC32f: {
++        ArrayRef k, c;
++        if (!CurveArray(t, o, "Knots", k) || !CurveArray(t, o, "Controls", c)) return false;
++        v.knotCount = k.count; v.knots = (const float*)k.data;
++        v.controlCount = c.count; v.controls = (const float*)c.data;
++        return true;
++    }
++    case kDaIdentity:
++        // Granny's identity: zero position, unit quaternion, unit scale/shear
++        for (int i = 0; i < dim; ++i)
++            C.push_back(dim == 4 ? (i == 3 ? 1.f : 0.f) : dim == 9 ? (i % 4 == 0 ? 1.f : 0.f) : 0.f);
++        K.push_back(0);
++        break;
++    case kDaConstant32f: {
++        ArrayRef c;
++        if (!CurveArray(t, o, "Controls", c) || c.count < dim) return false;
++        for (int i = 0; i < dim; ++i) C.push_back(ArrayValue(c, i));
++        K.push_back(0);
++        break;
++    }
++    case kD3Constant32f: case kD4Constant32f:
++        if (dim != (format == kD3Constant32f ? 3 : 4)) return false;
++        for (int i = 0; i < dim; ++i) C.push_back(CurveScalar<float>(t, o, "Controls", i));
++        K.push_back(0);
++        break;
++    case kD3K16uC16u: case kD3K8uC8u: case kD3I1K16uC16u: case kD3I1K8uC8u: {
++        if (dim != 3) return false;
++        ArrayRef kc;
++        if (!CurveArray(t, o, "KnotsControls", kc)) return false;
++        const bool one = format == kD3I1K16uC16u || format == kD3I1K8uC8u;
++        const int n = kc.count / (one ? 2 : 4);
++        uint32_t bits = (uint32_t)CurveScalar<uint16_t>(t, o, "OneOverKnotScaleTrunc") << 16;
++        float oneOverKnotScale;
++        memcpy(&oneOverKnotScale, &bits, 4);
++        for (int i = 0; i < n; ++i) K.push_back(oneOverKnotScale != 0 ? ArrayValue(kc, i) / oneOverKnotScale : 0.f);
++        for (int i = 0; i < n; ++i)
++            for (int j = 0; j < 3; ++j) {
++                float raw = ArrayValue(kc, n + (one ? i : i * 3 + j));
++                C.push_back(raw * CurveScalar<float>(t, o, "ControlScales", j) + CurveScalar<float>(t, o, "ControlOffsets", j));
++            }
++        break;
++    }
++    case kD4nK16uC15u: case kD4nK8uC7u: {
++        if (dim != 4) return false;
++        ArrayRef kc;
++        if (!CurveArray(t, o, "KnotsControls", kc)) return false;
++        const bool wide = format == kD4nK16uC15u;
++        const int n = kc.count / 4;
++        const float oneOverKnotScale = CurveScalar<float>(t, o, "OneOverKnotScale");
++        const uint16_t sel = CurveScalar<uint16_t>(t, o, "ScaleOffsetTableEntries");
++        const float unit = wide ? 1.f / 32767.f : 1.f / 127.f;
++        const int top = wide ? 0x8000 : 0x80, mask = top - 1;
++        float scale[4], offset[4];
++        for (int i = 0; i < 4; ++i) {
++            const int s = (sel >> (i * 4)) & 15;
++            scale[i] = kQuatScale[s] * unit;
++            offset[i] = kQuatOffset[s];
++        }
++        for (int i = 0; i < n; ++i) K.push_back(oneOverKnotScale != 0 ? ArrayValue(kc, i) / oneOverKnotScale : 0.f);
++        for (int i = 0; i < n; ++i) {
++            const int a = (int)ArrayValue(kc, n + i * 3), b = (int)ArrayValue(kc, n + i * 3 + 1),
++                      c = (int)ArrayValue(kc, n + i * 3 + 2);
++            const int s1 = ((b & top) ? 2 : 0) | ((c & top) ? 1 : 0);
++            const int s2 = (s1 + 1) & 3, s3 = (s2 + 1) & 3, s4 = (s3 + 1) & 3;
++            float q[4];
++            q[s2] = (a & mask) * scale[s2] + offset[s2];
++            q[s3] = (b & mask) * scale[s3] + offset[s3];
++            q[s4] = (c & mask) * scale[s4] + offset[s4];
++            float w2 = 1.f - (q[s2] * q[s2] + q[s3] * q[s3] + q[s4] * q[s4]);
++            q[s1] = w2 > 0 ? sqrtf(w2) : 0.f;
++            if (a & top) q[s1] = -q[s1];
++            C.insert(C.end(), q, q + 4);
++        }
++        break;
++    }
++    default:
++        return false;
++    }
++    v.knotCount = (int)K.size(); v.knots = K.data();
++    v.controlCount = (int)C.size(); v.controls = C.data();
++    return true;
++}
++
++struct CurveLoop { bool before = false, after = false; float dur = 0; };
++
++bool SampleCurve(const granny_curve2& curve, float t, int dim, float* out, const CurveLoop& loop = CurveLoop())
++{
++    CurveView cv;
++    if (!GetCurve(curve, dim, cv)) return false;
++    int n = cv.knotCount;
++    if (n <= 0 || cv.controlCount < n * dim || !cv.knots || !cv.controls) return false;
++    const float* K = cv.knots;
++    const float* C = cv.controls;
++    const bool wrapB = loop.before && n > 1 && loop.dur > 0, wrapA = loop.after && n > 1 && loop.dur > 0;
++    if (n == 1 || (t <= K[0] && !wrapB)) { memcpy(out, C, dim * 4); return true; }
++    if (t >= K[n - 1]) {
++        if (!wrapA) { memcpy(out, C + (n - 1) * dim, dim * 4); return true; }
++        t -= loop.dur;
++    }
++    if (t < K[0]) t = K[0];
++    // Granny's curves are B-splines (Cox-de Boor) over the knots themselves:
++    // between K[k-1] and K[k] the controls C[k-d..k] are used, and the ends are
++    // extended by repeating the first/last knot and control (no looping).
++    // Checked against the Granny 2.11 SDK (GrannySampleBSpline,
++    // GrannyConstructBSplineBuffers, GrannyEvaluateCurveAtT).
++    int k = 1;
++    {
++        int lo = 0, hi = n - 1;  // K[lo] <= t < K[hi]
++        while (hi - lo > 1) {
++            int mid = (lo + hi) / 2;
++            if (K[mid] <= t) lo = mid; else hi = mid;
++        }
++        k = hi;
++    }
++    const int d = cv.degree < 0 ? 0 : (cv.degree > 3 ? 3 : cv.degree);
++    // Outside the curve: clamp, or on a looped end wrap around with period
++    // n - 1. The last knot (the duration) is the same moment as the first, so
++    // on a looped end the last control is replaced by the first one (checked
++    // against Granny on monster/metinstone_02/metinstone_drop).
++    const int P = n - 1;
++    auto knot = [&](int i) -> float {
++        if (i < 0) return wrapB && i + P >= 0 ? K[i + P] - loop.dur : K[0];
++        if (i >= n) return wrapA && i - P < n ? K[i - P] + loop.dur : K[n - 1];
++        return K[i];
++    };
++    auto ctrl = [&](int i) -> const float* {
++        if (i < 0) return C + (wrapB && i + P >= 0 ? i + P : 0) * dim;
++        if (i >= n - 1 && wrapA) return C + (i - P < n ? i - P : n - 1) * dim;
++        if (i >= n) return C + (n - 1) * dim;
++        return C + i * dim;
++    };
++    // de Boor: interval l = k - 1, basis b uses control b + 1
++    const int l = k - 1;
++    float pts[4][9];
++    for (int j = 0; j <= d; ++j) memcpy(pts[j], ctrl(j + l - d + 1), dim * 4);
++    for (int r = 1; r <= d; ++r)
++        for (int j = d; j >= r; --j) {
++            const float u0 = knot(j + l - d), u1 = knot(j + 1 + l - r);
++            const float a = u1 > u0 ? (t - u0) / (u1 - u0) : 0.f;
++            for (int i = 0; i < dim; ++i) pts[j][i] = (1 - a) * pts[j - 1][i] + a * pts[j][i];
++        }
++    memcpy(out, pts[d], dim * 4);
++    return true;
++}
++
++void SampleTrack(const granny_transform_track& tr, float t, const granny_transform& rest, granny_transform& out,
++                 const CurveLoop& loop)
++{
++    // A curve without keys means identity (like Granny's identity vector),
++    // not the bone's rest pose: some monster tracks carry an empty scale curve
++    // while the rest pose is scaled.
++    (void)rest;
++    memset(&out, 0, sizeof out);
++    out.Flags = 7;
++    out.Orientation[3] = 1;
++    out.ScaleShear[0][0] = out.ScaleShear[1][1] = out.ScaleShear[2][2] = 1;
+     float q[4];
+-    if (SampleCurve(tr.OrientationCurve, t, 4, q)) {
++    if (SampleCurve(tr.OrientationCurve, t, 4, q, loop)) {
+         float l = sqrtf(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]);
+         if (l > 1e-8f) for (int i = 0; i < 4; ++i) out.Orientation[i] = q[i] / l;
+     }
+-    SampleCurve(tr.PositionCurve, t, 3, out.Position);
+-    SampleCurve(tr.ScaleShearCurve, t, 9, &out.ScaleShear[0][0]);
++    SampleCurve(tr.PositionCurve, t, 3, out.Position, loop);
++    SampleCurve(tr.ScaleShearCurve, t, 9, &out.ScaleShear[0][0], loop);
+ }
+ 
+ void SampleLocalPose(GrnInstance* inst, int boneCount, std::vector<granny_transform>& local)
+@@ -703,17 +934,25 @@
+         if (w <= 0 || !c->tg) continue;
+         float dur = c->anim->Duration;
+         float t = LocalClock(c);
++        // Like Granny, a curve wraps around at an end that the control loops
++        // over (before the start: controls from the end; after the end:
++        // controls from the start); a played-once end is clamped.
++        bool loopBefore = false, loopAfter = false;
+         if (dur > 0) {
++            const float iter = floorf(t / dur);
++            loopBefore = c->loopCount == 0 || iter > 0;
++            loopAfter = c->loopCount == 0 || iter < c->loopCount - 1;
+             if (c->loopCount == 0) { t = fmodf(t, dur); if (t < 0) t += dur; }
+-            else if (t > dur * c->loopCount) t = dur;
++            else if (t > dur * c->loopCount) { t = dur; loopAfter = false; }
+             else if (t > dur) { t = fmodf(t, dur); }
+-            if (t < 0) t = 0;
++            if (t < 0) { t = 0; loopBefore = false; }
+         }
++        CurveLoop loop{ loopBefore, loopAfter, dur };
+         for (int b = 0; b < boneCount && b < (int)c->boneTrack.size(); ++b) {
+             int ti = c->boneTrack[b];
+             if (ti < 0) continue;
+             granny_transform s;
+-            SampleTrack(c->tg->TransformTracks[ti], t, sk->Bones[b].LocalTransform, s);
++            SampleTrack(c->tg->TransformTracks[ti], t, sk->Bones[b].LocalTransform, s, loop);
+             granny_transform& a = acc[b];
+             if (wsum[b] > 0) {
+                 float d = a.Orientation[0] * s.Orientation[0] + a.Orientation[1] * s.Orientation[1] +
+@@ -1139,9 +1378,15 @@
+     int bc = inst->skel->BoneCount;
+     c->boneTrack.assign(bc, -1);
+     if (c->tg) {
++        // Tracks bind to bones by exact name, like Granny: a track "equip_box"
++        // does not drive the bone "equip_Box" (that bone keeps its rest pose).
++        // With duplicate names every bone of that name takes the last track of
++        // that name (checked against Granny on npc2/halloween1).
+         for (int t = 0; t < c->tg->TransformTrackCount; ++t) {
+-            granny_int32x b;
+-            if (FindBone(inst->skel, c->tg->TransformTracks[t].Name, &b) && c->boneTrack[b] < 0) c->boneTrack[b] = t;
++            const char* name = c->tg->TransformTracks[t].Name;
++            if (!name) continue;
++            for (int b = 0; b < bc; ++b)
++                if (inst->skel->Bones[b].Name && strcmp(inst->skel->Bones[b].Name, name) == 0) c->boneTrack[b] = t;
+         }
+     }
+     c->clockBase = StartTime;
+--- /dev/null
++++ b/tools/gr2dump.cpp
+@@ -0,0 +1,134 @@
++// gr2dump: a digest of everything a .gr2 file holds once the runtime has loaded it: skeletons and bones, animations
++// with their tracks and curves (knots and control values), and the sizes of meshes and materials.
++//
++//   gr2dump file.gr2...        one line per file: path, digest, counts
++//
++// Two files that give the same line carry the same data for the game. It checks a file written by gr2raw against its
++// original without comparing the bytes of the files, which differ by design.
++#include <granny.h>
++
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include <vector>
++
++namespace
++{
++    struct Hash
++    {
++        uint64_t h = 1469598103934665603ull;
++        void Bytes(const void* p, size_t n)
++        {
++            const unsigned char* b = static_cast<const unsigned char*>(p);
++            for (size_t i = 0; i < n; ++i) { h ^= b[i]; h *= 1099511628211ull; }
++        }
++        template <class T> void Value(const T& v) { Bytes(&v, sizeof(v)); }
++        void Text(const char* s) { if (s) Bytes(s, strlen(s) + 1); else Value(0); }
++    };
++
++    void Curve(Hash& h, const granny_curve2& curve)
++    {
++        const granny_old_curve* c = static_cast<const granny_old_curve*>(curve.CurveData.Object);
++        if (!c) { h.Value(0); return; }
++        h.Value(c->Degree);
++        h.Value(c->KnotCount);
++        if (c->Knots && c->KnotCount > 0) h.Bytes(c->Knots, sizeof(granny_real32) * c->KnotCount);
++        h.Value(c->ControlCount);
++        if (c->Controls && c->ControlCount > 0) h.Bytes(c->Controls, sizeof(granny_real32) * c->ControlCount);
++    }
++
++    void Group(Hash& h, const granny_track_group* g, int& tracks)
++    {
++        if (!g) return;
++        h.Text(g->Name);
++        h.Value(g->Flags);
++        h.Value(g->InitialPlacement);
++        h.Value(g->LoopTranslation);
++        for (int i = 0; i < g->TransformTrackCount; ++i) {
++            const granny_transform_track& t = g->TransformTracks[i];
++            h.Text(t.Name);
++            h.Value(t.Flags);
++            Curve(h, t.OrientationCurve);
++            Curve(h, t.PositionCurve);
++            Curve(h, t.ScaleShearCurve);
++            ++tracks;
++        }
++        for (int i = 0; i < g->VectorTrackCount; ++i) {
++            const granny_vector_track& t = g->VectorTracks[i];
++            h.Text(t.Name);
++            h.Value(t.TrackKey);
++            h.Value(t.Dimension);
++            Curve(h, t.ValueCurve);
++            ++tracks;
++        }
++        for (int i = 0; i < g->TextTrackCount; ++i) {
++            h.Text(g->TextTracks[i].Name);
++            for (int e = 0; e < g->TextTracks[i].EntryCount; ++e) {
++                h.Value(g->TextTracks[i].Entries[e].TimeStamp);
++                h.Text(g->TextTracks[i].Entries[e].Text);
++            }
++        }
++    }
++
++    bool Dump(const char* path)
++    {
++        FILE* f = fopen(path, "rb");
++        if (!f) { fprintf(stderr, "%s: cannot read\n", path); return false; }
++        std::vector<char> data;
++        fseek(f, 0, SEEK_END);
++        data.resize(ftell(f));
++        fseek(f, 0, SEEK_SET);
++        if (fread(data.data(), 1, data.size(), f) != data.size()) { fclose(f); return false; }
++        fclose(f);
++        granny_file* file = GrannyReadEntireFileFromMemory(static_cast<granny_int32x>(data.size()), data.data());
++        granny_file_info* info = file ? GrannyGetFileInfo(file) : nullptr;
++        if (!info) { fprintf(stderr, "%s: failed to load\n", path); if (file) GrannyFreeFile(file); return false; }
++
++        Hash h;
++        int bones = 0, tracks = 0;
++        for (int s = 0; s < info->SkeletonCount; ++s) {
++            const granny_skeleton* sk = info->Skeletons[s];
++            h.Text(sk->Name);
++            for (int b = 0; b < sk->BoneCount; ++b) {
++                h.Text(sk->Bones[b].Name);
++                h.Value(sk->Bones[b].ParentIndex);
++                h.Value(sk->Bones[b].LocalTransform);
++                h.Value(sk->Bones[b].InverseWorld4x4);
++                ++bones;
++            }
++        }
++        for (int a = 0; a < info->AnimationCount; ++a) {
++            const granny_animation* an = info->Animations[a];
++            h.Text(an->Name);
++            h.Value(an->Duration);
++            h.Value(an->TimeStep);
++            h.Value(an->Oversampling);
++            for (int g = 0; g < an->TrackGroupCount; ++g)
++                Group(h, an->TrackGroups[g], tracks);
++        }
++        for (int g = 0; g < info->TrackGroupCount; ++g)
++            Group(h, info->TrackGroups[g], tracks);
++        for (int m = 0; m < info->MeshCount; ++m) {
++            h.Text(info->Meshes[m]->Name);
++            h.Value(GrannyGetMeshVertexCount(info->Meshes[m]));
++            h.Value(GrannyGetMeshIndexCount(info->Meshes[m]));
++        }
++        for (int m = 0; m < info->MaterialCount; ++m)
++            h.Text(info->Materials[m] ? info->Materials[m]->Name : nullptr);
++        for (int t = 0; t < info->TextureCount; ++t)
++            h.Text(info->Textures[t] ? info->Textures[t]->FromFileName : nullptr);
++        printf("%s %016llx skeletons=%d bones=%d animations=%d tracks=%d meshes=%d\n", path,
++               static_cast<unsigned long long>(h.h), info->SkeletonCount, bones, info->AnimationCount, tracks, info->MeshCount);
++        GrannyFreeFile(file);
++        return true;
++    }
++}
++
++int main(int argc, char** argv)
++{
++    if (argc < 2) { fprintf(stderr, "usage: gr2dump file.gr2...\n"); return 2; }
++    int failed = 0;
++    for (int i = 1; i < argc; ++i)
++        if (!Dump(argv[i])) ++failed;
++    return failed ? 1 : 0;
++}
+--- /dev/null
++++ b/tools/gr2raw.cpp
+@@ -0,0 +1,359 @@
++// gr2raw: stores every Oodle-1 section of a .gr2 file uncompressed.
++//
++//   gr2raw in.gr2 out.gr2          convert one file
++//   gr2raw --dir <in> <out>        convert every .gr2 under <in>; files that cannot be converted are copied
++//   gr2raw --measure <dir>         sizes only, nothing written
++//
++// The sections of a file are stored raw (type 0), with Oodle-1 (types 1 and 2) or with BitKnit2 (type 4).
++// Both runtimes read raw sections without any decompression, so a raw file loads without the Oodle-1 pass
++// that makes up most of the time spent on the class motions.
++//
++// A file is a header (magic, file info, one 44-byte entry per section) followed by regions that tile the rest
++// of the file without gaps: for each section its data, its pointer fixups (12 bytes each) and its mixed
++// marshalling fixups (16 bytes each). The exporters put them in two orders (all data, then all fixups; or the
++// fixups of a section in front of its data); the order found is kept. Only the section type, the stored size
++// and the offsets change. The expanded bytes of every section, the fixups and the fields First16Bit and
++// First8Bit stay as they are. The total size and the checksum in the file info (CRC-32 from the end of the
++// file info to the end of the file) are set again. Each result is read back and compared with the original,
++// section by section, before it is written. A file that is not in this layout, or uses BitKnit2, is left alone
++// and reported.
++//
++// Alignment: raw sections are written back to back, without padding to `InternalAlignment`. The files the
++// exporters wrote raw themselves (type 0, 139 of the 758 sample files) are laid out the same way, and the
++// runtimes copy a section into their own aligned memory before using it. Whether the Granny SDK on Windows
++// is as tolerant is the open check of docs/plan/ladezeit-packs.md R3. The walk does not follow links.
++#include <algorithm>
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include <filesystem>
++#include <map>
++#include <string>
++#include <vector>
++
++extern "C" {
++#include "oodle1.h"
++}
++
++namespace
++{
++    const uint32_t kMagics[][4] = {
++        {3400558520u, 263286264u, 2123133572u, 503322974u},
++        {3228360233u, 726901946u, 2780296485u, 4007814902u},
++        {1581882341u, 337601391u, 2850755358u, 3303915152u},
++    };
++
++    const size_t kFileInfo = 0x20;
++    const size_t kSectionEntry = 44;
++    const size_t kFixupSize = 12;
++    const size_t kMixedSize = 16;
++
++    typedef std::vector<uint8_t> Bytes;
++
++    uint32_t Get32(const Bytes& b, size_t o) { uint32_t v; memcpy(&v, b.data() + o, 4); return v; }
++    void Put32(Bytes& b, size_t o, uint32_t v) { memcpy(b.data() + o, &v, 4); }
++
++    uint32_t Crc32(const uint8_t* p, size_t n)
++    {
++        static uint32_t table[256];
++        if (!table[1])
++            for (uint32_t i = 0; i < 256; ++i) {
++                uint32_t c = i;
++                for (int k = 0; k < 8; ++k) c = (c & 1) ? 0xEDB88320u ^ (c >> 1) : c >> 1;
++                table[i] = c;
++            }
++        uint32_t c = 0xFFFFFFFFu;
++        for (size_t i = 0; i < n; ++i) c = table[(c ^ p[i]) & 0xFF] ^ (c >> 8);
++        return c ^ 0xFFFFFFFFu;
++    }
++
++    // Fields of a section entry, by index in the 44 bytes.
++    enum { kCompression, kDataOffset, kStoredSize, kExpandedSize, kAlignment, kFirst16, kFirst8,
++           kFixupOffset, kFixupCount, kMixedOffset, kMixedCount, kFields };
++
++    enum ERegion { kData, kFixups, kMixed };
++
++    struct Region
++    {
++        ERegion kind;
++        size_t section;
++        uint32_t offset;	// in the original file
++        Bytes bytes;		// data: expanded
++    };
++
++    struct File
++    {
++        size_t headerEnd = 0;		// end of the file info
++        Bytes head;			// header including the section table
++        std::vector<std::vector<uint32_t>> entries;
++        std::vector<Region> regions;	// in file order, empty ones included
++    };
++
++    bool UnOodle1(Bytes comp, uint32_t compLen, Bytes& out, uint32_t outLen, uint32_t stop0, uint32_t stop1)
++    {
++        out.assign(outLen + 16, 0);
++        if (compLen == 0) { out.resize(outLen); return true; }
++        // the three stream parameters come first; the stops are offsets into the expanded data
++        if (compLen < sizeof(TParameter) * 3 || comp.size() < compLen || stop0 > stop1 || stop1 > outLen) return false;
++        comp.resize(compLen + 16, 0);
++        TParameter params[3];
++        memcpy(params, comp.data(), sizeof(params));
++        TDecoder dec;
++        Decoder_Init(&dec, comp.data() + sizeof(params));
++        uint32_t steps[] = { stop0, stop1, outLen };
++        uint8_t* p = out.data();
++        for (int i = 0; i < 3; ++i) {
++            TDictionary dict;
++            Dictionary_Init(&dict, &params[i]);
++            while (p < out.data() + steps[i]) {
++                uint32_t n = Dictionary_Decompress_Block(&dict, &dec, p);
++                if (n == 0) { Dictionary_Free(&dict); return false; }
++                p += n;
++            }
++            Dictionary_Free(&dict);
++        }
++        out.resize(outLen);
++        return true;
++    }
++
++    // Reads the layout; `why` names what is wrong when it returns false.
++    bool Parse(const Bytes& f, File& g, std::string& why)
++    {
++        if (f.size() < 0x60) { why = "too short"; return false; }
++        bool known = false;
++        for (int i = 0; i < 3; ++i) if (memcmp(f.data(), kMagics[i], 16) == 0) known = true;
++        if (!known) { why = "unknown magic"; return false; }
++        const uint32_t fileInfoSize = Get32(f, kFileInfo + 12), count = Get32(f, kFileInfo + 16);
++        g.headerEnd = kFileInfo + fileInfoSize;
++        const size_t tableEnd = g.headerEnd + count * kSectionEntry;
++        if (count > 64 || tableEnd > f.size()) { why = "section table"; return false; }
++        if (Get32(f, kFileInfo + 4) != f.size()) { why = "total size field"; return false; }
++        if (Crc32(f.data() + g.headerEnd, f.size() - g.headerEnd) != Get32(f, kFileInfo + 8)) { why = "checksum rule differs"; return false; }
++        g.head.assign(f.begin(), f.begin() + tableEnd);
++        g.entries.assign(count, std::vector<uint32_t>(kFields));
++        for (uint32_t s = 0; s < count; ++s)
++            for (int k = 0; k < kFields; ++k) g.entries[s][k] = Get32(f, g.headerEnd + s * kSectionEntry + k * 4);
++
++        // every region with its place in the file
++        struct Raw { ERegion kind; size_t section; uint32_t offset; size_t size; };
++        std::vector<Raw> raws;
++        for (size_t s = 0; s < count; ++s) {
++            const std::vector<uint32_t>& e = g.entries[s];
++            raws.push_back({ kData, s, e[kDataOffset], e[kStoredSize] });
++            raws.push_back({ kFixups, s, e[kFixupOffset], (size_t)e[kFixupCount] * kFixupSize });
++            raws.push_back({ kMixed, s, e[kMixedOffset], (size_t)e[kMixedCount] * kMixedSize });
++        }
++        // by offset; empty regions keep their table order in front of the one that starts at their offset
++        std::stable_sort(raws.begin(), raws.end(), [](const Raw& a, const Raw& b) {
++            if (a.offset != b.offset) return a.offset < b.offset;
++            return (a.size != 0) < (b.size != 0);
++        });
++        size_t pos = tableEnd;
++        for (const Raw& r : raws) {
++            if (r.size == 0) {
++                if (r.offset > f.size() || (r.offset != pos && r.offset != f.size() && r.offset < pos)) { why = "empty region off the layout"; return false; }
++                g.regions.push_back({ r.kind, r.section, r.offset, Bytes() });
++                continue;
++            }
++            if (r.offset != pos || pos + r.size > f.size()) { why = "regions do not tile the file"; return false; }
++            Region reg{ r.kind, r.section, r.offset, Bytes(f.begin() + pos, f.begin() + pos + r.size) };
++            g.regions.push_back(reg);
++            pos += r.size;
++        }
++        if (pos != f.size()) { why = "bytes after the last region"; return false; }
++
++        for (Region& reg : g.regions) {
++            if (reg.kind != kData || reg.bytes.empty()) continue;
++            const std::vector<uint32_t>& e = g.entries[reg.section];
++            const uint32_t ctype = e[kCompression];
++            if (ctype == 0) {
++                if (e[kStoredSize] != e[kExpandedSize]) { why = "raw section with two sizes"; return false; }
++            } else if (ctype == 1 || ctype == 2) {
++                Bytes expanded;
++                if (!UnOodle1(reg.bytes, e[kStoredSize], expanded, e[kExpandedSize], e[kFirst16], e[kFirst8])) { why = "oodle1 failed"; return false; }
++                reg.bytes.swap(expanded);
++            } else {
++                why = ctype == 4 ? "BitKnit2" : "unknown compression";
++                return false;
++            }
++        }
++        return true;
++    }
++
++    bool Write(const File& g, Bytes& out)
++    {
++        out = g.head;
++        // new offset of every original region start, to place the empty ones
++        std::map<uint32_t, uint32_t> moved;
++        size_t pos = out.size();
++        std::vector<uint32_t> newOffset(g.regions.size());
++        for (size_t i = 0; i < g.regions.size(); ++i) {
++            if (!g.regions[i].bytes.empty()) {
++                moved[g.regions[i].offset] = (uint32_t)pos;
++                pos += g.regions[i].bytes.size();
++            }
++        }
++        const uint32_t end = (uint32_t)pos;
++        for (size_t i = 0; i < g.regions.size(); ++i) {
++            const Region& r = g.regions[i];
++            if (!r.bytes.empty()) { newOffset[i] = moved[r.offset]; continue; }
++            auto it = moved.lower_bound(r.offset);
++            newOffset[i] = it == moved.end() ? end : it->second;
++        }
++        for (size_t i = 0; i < g.regions.size(); ++i) {
++            const Region& r = g.regions[i];
++            const size_t e = g.headerEnd + r.section * kSectionEntry;
++            if (r.kind == kData) {
++                Put32(out, e + kDataOffset * 4, newOffset[i]);
++                Put32(out, e + kCompression * 4, 0);
++                Put32(out, e + kStoredSize * 4, (uint32_t)r.bytes.size());
++            } else if (r.kind == kFixups) {
++                Put32(out, e + kFixupOffset * 4, newOffset[i]);
++            } else {
++                Put32(out, e + kMixedOffset * 4, newOffset[i]);
++            }
++            out.insert(out.end(), r.bytes.begin(), r.bytes.end());
++        }
++        Put32(out, kFileInfo + 4, (uint32_t)out.size());
++        Put32(out, kFileInfo + 8, Crc32(out.data() + g.headerEnd, out.size() - g.headerEnd));
++        return true;
++    }
++
++    // The same expanded bytes in every region, the same fixup counts and section boundaries.
++    bool SameContent(const File& a, const File& b)
++    {
++        if (a.entries.size() != b.entries.size() || a.regions.size() != b.regions.size()) return false;
++        for (size_t s = 0; s < a.entries.size(); ++s)
++            for (int k : { kExpandedSize, kAlignment, kFirst16, kFirst8, kFixupCount, kMixedCount })
++                if (a.entries[s][k] != b.entries[s][k]) return false;
++        auto find = [](const File& f, ERegion kind, size_t section) -> const Bytes* {
++            for (const Region& r : f.regions) if (r.kind == kind && r.section == section) return &r.bytes;
++            return nullptr;
++        };
++        for (size_t s = 0; s < a.entries.size(); ++s)
++            for (ERegion kind : { kData, kFixups, kMixed }) {
++                const Bytes* x = find(a, kind, s);
++                const Bytes* y = find(b, kind, s);
++                if (!x || !y || *x != *y) return false;
++            }
++        return a.head.size() == b.head.size() && memcmp(a.head.data(), b.head.data(), kFileInfo + 4) == 0;
++    }
++
++    bool ReadFile(const std::string& path, Bytes& out)
++    {
++        FILE* f = fopen(path.c_str(), "rb");
++        if (!f) return false;
++        fseek(f, 0, SEEK_END);
++        long n = ftell(f);
++        fseek(f, 0, SEEK_SET);
++        out.resize(n > 0 ? n : 0);
++        bool ok = n > 0 && fread(out.data(), 1, n, f) == (size_t)n;
++        fclose(f);
++        return ok;
++    }
++
++    bool WriteFile(const std::string& path, const Bytes& b)
++    {
++        std::error_code ec;
++        std::filesystem::create_directories(std::filesystem::path(path).parent_path(), ec);
++        FILE* f = fopen(path.c_str(), "wb");
++        if (!f) return false;
++        bool ok = fwrite(b.data(), 1, b.size(), f) == b.size();
++        return fclose(f) == 0 && ok;
++    }
++
++    // 0 converted, 1 left alone (reason in why), 2 error
++    int Convert(const Bytes& in, Bytes& out, std::string& why)
++    {
++        File original;
++        if (!Parse(in, original, why)) return 1;
++        bool any = false;
++        for (const std::vector<uint32_t>& e : original.entries) if (e[kCompression] != 0) any = true;
++        if (!any) { why = "already raw"; return 1; }
++        if (!Write(original, out)) { why = "write"; return 2; }
++        File back;
++        std::string whyBack;
++        if (!Parse(out, back, whyBack) || !SameContent(original, back)) {
++            why = "read back differs: " + whyBack;
++            return 2;
++        }
++        for (const std::vector<uint32_t>& e : back.entries) if (e[kCompression] != 0) { why = "section still compressed"; return 2; }
++        return 0;
++    }
++
++    bool IsGr2(const std::filesystem::path& p)
++    {
++        std::string e = p.extension().string();
++        std::transform(e.begin(), e.end(), e.begin(), [](unsigned char c) { return (char)tolower(c); });
++        return e == ".gr2";
++    }
++
++    void Walk(const std::string& dir, std::vector<std::string>& out)
++    {
++        std::error_code ec;
++        for (std::filesystem::recursive_directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec))
++            if (it->is_regular_file(ec) && IsGr2(it->path()))
++                out.push_back(it->path().lexically_relative(dir).generic_string());
++    }
++
++    int Dir(const std::string& in, const std::string& outDir, bool write)
++    {
++        if (write) {
++            // writing into the input (or below it) would convert the files in place and read its own output
++            std::error_code ec;
++            const std::filesystem::path a = std::filesystem::weakly_canonical(in, ec), b = std::filesystem::weakly_canonical(outDir, ec);
++            const std::string as = a.generic_string() + "/", bs = b.generic_string() + "/";
++            if (bs.compare(0, as.size(), as) == 0 || as.compare(0, bs.size(), bs) == 0) {
++                fprintf(stderr, "the output folder must be separate from the input folder\n");
++                return 2;
++            }
++        }
++        std::vector<std::string> files;
++        Walk(in, files);
++        std::sort(files.begin(), files.end());
++        size_t converted = 0, left = 0, failed = 0;
++        unsigned long long before = 0, after = 0;
++        std::vector<std::pair<std::string, size_t>> reasons;
++        for (const std::string& rel : files) {
++            Bytes data, out;
++            if (!ReadFile(in + "/" + rel, data)) { fprintf(stderr, "%s: cannot read\n", rel.c_str()); ++failed; continue; }
++            std::string why;
++            const int r = Convert(data, out, why);
++            if (r == 0) {
++                ++converted;
++                before += data.size();
++                after += out.size();
++                if (write && !WriteFile(outDir + "/" + rel, out)) { fprintf(stderr, "%s: cannot write\n", rel.c_str()); ++failed; }
++            } else if (r == 1) {
++                ++left;
++                bool found = false;
++                for (auto& x : reasons) if (x.first == why) { ++x.second; found = true; }
++                if (!found) reasons.push_back({ why, 1 });
++                if (write && !WriteFile(outDir + "/" + rel, data)) { fprintf(stderr, "%s: cannot write\n", rel.c_str()); ++failed; }
++            } else {
++                ++failed;
++                fprintf(stderr, "%s: %s\n", rel.c_str(), why.c_str());
++            }
++        }
++        printf("%zu files: %zu converted (%llu -> %llu bytes), %zu left alone, %zu failed\n", files.size(), converted, before, after, left, failed);
++        for (auto& x : reasons) printf("  left alone: %s: %zu\n", x.first.c_str(), x.second);
++        return failed ? 1 : 0;
++    }
++}
++
++int main(int argc, char** argv)
++{
++    if (argc == 4 && !strcmp(argv[1], "--dir")) return Dir(argv[2], argv[3], true);
++    if (argc == 3 && !strcmp(argv[1], "--measure")) return Dir(argv[2], "", false);
++    if (argc == 3 && argv[1][0] != '-') {
++        Bytes in, out;
++        std::string why;
++        if (!ReadFile(argv[1], in)) { fprintf(stderr, "%s: cannot read\n", argv[1]); return 2; }
++        const int r = Convert(in, out, why);
++        if (r == 0) return WriteFile(argv[2], out) ? 0 : 2;
++        fprintf(stderr, "%s: %s\n", argv[1], why.c_str());
++        return r == 1 ? 3 : 2;
++    }
++    fprintf(stderr, "usage: gr2raw in.gr2 out.gr2 | gr2raw --dir <in> <out> | gr2raw --measure <dir>\n");
++    return 2;
++}

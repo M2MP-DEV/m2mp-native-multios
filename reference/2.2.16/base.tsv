@@ -1,0 +1,4 @@
+id	kind	source	ref	version	sha256	check
+tieru-overlay	git	https://github.com/TieruYT/metin2-playerbots.git	e066dcf037fde42ef17d12b451786811ea7502a0	2.2.16	cc5ddce20ab04b497d062e0ff2a9bcd97d5e7063276525233c25016f272c8da4	git-archive-tar
+tieru-server-update	url	https://github.com/TieruYT/metin2-playerbots/releases/download/v2.2.16/metin2-server-update-2.2.16.zip	-	2.2.16	6ad6a267ac49ab0178a44ce6ed0b1e6123b96ea888deaa0ff9222f32ea6b6054	zip
+engine-r41023	byo	-	-	r41023	-	__REVISION__=41023;files.sha256

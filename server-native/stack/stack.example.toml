@@ -1,0 +1,54 @@
+# SPDX-License-Identifier: MIT
+# Neutral example of a stack file for stackctl, for a game server source of your own. stackctl knows nothing about
+# your engine: you say which commands to run, which ports and keys your configuration files need, and stackctl
+# fills your configuration templates before every start. Copy this file, then:
+#   stackctl -c stack.toml db init                          # create the private database
+#   stackctl -c stack.toml db import -d account sql/account/    # your schema files, sorted by name
+#   stackctl -c stack.toml start                            # database first, then the services in order of depends_on
+#   stackctl -c stack.toml status
+#   stackctl -c stack.toml stop
+
+[stack]
+name = "example"
+dir = "state"              # instance folder (run/, logs/, db/, secrets/), relative to this file
+
+[logs]
+max_mb = 50
+keep = 4
+
+[database]
+enabled = true
+port = 13306               # 127.0.0.1 only
+basedir = ""               # folder with bin/mariadbd; empty: PATH and $M2NATIVE_MARIADB_BASEDIR
+options = ["innodb_buffer_pool_size=256M"]
+
+# Placeholders available in every template: {{name}} {{work_dir}} {{data_dir}} {{db_host}} {{db_port}} {{db_user}}
+# {{db_password}}, {{port}} (the port of the service) and every key of the service's vars table.
+# A template with an unknown placeholder stops the start with an error.
+
+[service.auth]
+command = ["./auth"]                     # whatever your source builds
+cwd = "server/auth"                      # work folder; templates are rendered into it
+port = 11002
+vars = { role = "auth" }
+depends_on = ["db"]
+restart = "on-failure"
+stop_timeout = 30
+
+[[service.auth.template]]
+src = "templates/server.conf.in"         # relative to this file
+dst = "server.conf"                      # relative to the work folder
+
+[service.game1]
+command = ["./game"]
+cwd = "server/game1"
+port = 13000
+vars = { role = "game", channel = "1", auth_port = "11002" }
+env = { TZ = "UTC" }
+depends_on = ["db", "auth"]
+restart = "on-failure"
+stop_timeout = 60
+
+[[service.game1.template]]
+src = "templates/server.conf.in"
+dst = "server.conf"

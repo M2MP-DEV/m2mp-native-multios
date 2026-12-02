@@ -1,0 +1,13 @@
+# SHA-256 of each file touched or replaced by the reference, with line ends normalised to LF, relative to the server folder
+# (the folder that holds __REVISION__). Files of the update archive are verified; the others come from the engine package and are
+# marked unverified until a checksum from an original r41023 package is added.
+57b61027c430ae0c61e411e4d2ddb60ed2e3892e7f6ff549a5a27d4512f89798  libthecore/include/stdafx.h
+11e530f0caba06f6bc3834c56a5b13dcc8d91ae5ae5427c0c0237565efe70ee5  libthecore/include/signal.h
+f54742f964c6580702bd620d23aba23ae9656aaf81b2d12180af57d34b96cc63  libthecore/src/signal.c
+813ac66cea188f02a91cc7ddd41cfc048c6c3e341d3251a4c872ee0d98ffaa63  libthecore/src/fdwatch.c
+3e66de7741303550bedaee33c494a1a2bd28dbff4fc47df7ee5e7953824e3f8c  game/src/cmd_general.cpp
+unverified  libsql/AsyncSQL.h
+unverified  db/src/DBManager.h
+unverified  libsql/Semaphore.h
+unverified  libsql/Semaphore.cpp
+unverified  libthecore/src/xmd5.c

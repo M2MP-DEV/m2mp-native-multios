@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: MIT
+# systemd user unit: starts a stack at login (or at boot with `loginctl enable-linger <user>`).
+# Copy to ~/.config/systemd/user/, replace the two paths, then:
+#   systemctl --user daemon-reload && systemctl --user enable --now m2native-stack
+[Unit]
+Description=m2native stack (stackctl)
+After=network.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/path/to/server-native/stack/stackctl -c /path/to/stack.toml start
+ExecStop=/path/to/server-native/stack/stackctl -c /path/to/stack.toml stop
+TimeoutStopSec=180
+
+[Install]
+WantedBy=default.target

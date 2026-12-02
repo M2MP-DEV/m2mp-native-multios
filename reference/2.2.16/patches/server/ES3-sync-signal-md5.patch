@@ -1,0 +1,17 @@
+--- a/libthecore/src/signal.c
++++ b/libthecore/src/signal.c
+@@ -7,3 +7,3 @@
+ void signal_timer_enable(int timeout_seconds) {}
+-#elif defined(__FreeBSD__) || defined(__linux__)
++#elif !defined(M2NATIVE_CORE) && (defined(__FreeBSD__) || defined(__linux__))
+ #define RETSIGTYPE void
+--- a/game/src/cmd_general.cpp
++++ b/game/src/cmd_general.cpp
+@@ -1,7 +1,3 @@
+ #include "stdafx.h"
+-#if defined(__FreeBSD__) || defined(__linux__)
+-#include <md5.h>
+-#else
+ #include "../../libthecore/include/xmd5.h"
+-#endif
+ 

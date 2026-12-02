@@ -1,0 +1,4 @@
+# Written by stackctl for {{name}}; edit the template, not this file.
+listen_port = {{port}}
+greeting = {{greeting}}
+data_dir = {{data_dir}}
