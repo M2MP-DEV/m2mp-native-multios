@@ -6,6 +6,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/), and the proj
 ## [Unreleased]
 
 ### Fixed
+- CI: the client job on Linux installs the X11, Wayland and sound development files SDL3 needs.
 - CI: the server job installs MariaDB on Linux; the stackctl database test skips cleanly when no MariaDB install-db is found (a MySQL server alone is not enough).
 
 ## [0.1.0] - 2026-12-02

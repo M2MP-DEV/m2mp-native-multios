@@ -67,6 +67,12 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
+      # SDL3 needs the X11 or Wayland and the sound development files on Linux
+      - if: runner.os == 'Linux'
+        run: >-
+          sudo apt-get update && sudo apt-get install -y libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev
+          libxss-dev libxfixes-dev libxtst-dev libwayland-dev libxkbcommon-dev libegl-dev libgl-dev libasound2-dev libpulse-dev
+          libdrm-dev libgbm-dev
       - shell: bash
         run: bash tests/build_client.sh
   check:
