@@ -34,15 +34,15 @@ jobs:
       - run: python -m unittest discover -v -s tests/python -p test_reference.py
       - run: python -m unittest discover -v -s tests/python -p test_scan_source.py
       - run: python -m unittest discover -v -s tests/python -p test_check_tree.py
-  # The server core has no Windows backend yet (WSAPoll); shown, not required.
+  # The server core on Windows (WSAPoll, semaphore, signal no-op), required: builds with MSVC and runs the self test.
   server-core-windows:
     runs-on: windows-latest
-    continue-on-error: true
     steps:
       - uses: actions/checkout@v5
       - run: cmake -S server-native/core -B build/core
       - run: cmake --build build/core --config Release
       - run: ctest --test-dir build/core -C Release --output-on-failure
+      - run: build/core/Release/m2native_selftest.exe
   # Client side: render layer and sound engine against the pinned free libraries, offline tests. Required on macOS;
   # on Linux and Windows shown, not required, while those systems are not verified.
   client-macos:

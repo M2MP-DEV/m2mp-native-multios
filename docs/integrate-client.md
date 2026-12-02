@@ -31,9 +31,10 @@ clock, paths, settings, sockets, worker thread). Every step has four parts: what
 | Language | C++17 or later for the layer (C++20 in the M2MP client); SDL3 for the SDL3 backend; `stb_image.h` on the include path of the platform target (CMake: `M2N_STB_INCLUDE_DIR`). The layer and the headers are in `client-native/` (`platform/`, `wincompat/`); its `CMakeLists.txt` builds the targets `m2native::platform` and `m2native::wincompat` and documents its inputs. |
 | Windows types | On macOS and Linux the client's `windows.h` and DirectX includes are answered by the compatibility headers in `client-native/wincompat/include`, placed first on the include path of every target that needs them (CMake: link `m2native::wincompat`). |
 | Free libraries | `python3 tools/fetch_deps.py --dest deps`, then pass `M2N_MINIAUDIO_DIR=deps/miniaudio`, `M2N_XIPH_DIR=deps/xiph`, `M2N_STB_INCLUDE_DIR=deps/stb`; build SDL3 from `deps/SDL3-3.2.30` or use a system SDL3 3.2. |
-| Tools | CMake 3.25 or later, Python 3.12 or later. |
+| Tools | CMake 3.25 or later, Python 3.12 or later. On Windows: Visual Studio (tested: 18) with the C++ workload; run CMake with the Ninja generator from an "x64 Native Tools" prompt (or after `vcvars64.bat`), or use the Visual Studio generator, and pass `--config Release` to `cmake --build`. |
 
-Run `python3 tools/scan_source.py <client source folder>` first. Its `windows`, `directx` and `include` hits show where
+Run `python3 tools/scan_source.py <client source folder>` first (on Windows `py -3` or `python` in place of `python3`; the
+`python3` of the Microsoft Store is only a stub). Its `windows`, `directx` and `include` hits show where
 steps EC1 to EC10 will land. A Direct3D 8 header (`d3d8.h`) in the list means the client is out of scope.
 
 ## Step EC1: file list
@@ -216,7 +217,7 @@ stored in a 32-bit `long`.
 **How.** Introduce one handle type (`intptr_t`) and two helpers: one that builds a Python integer from a pointer and one
 that reads it back. Replace each call site. Do not widen anything that is not a pointer.
 
-**Check.** `grep -rn 'Py_BuildValue("l"' <client folder>` finds no pointer any more. In the running client, open and close
+**Check.** `grep -rn 'Py_BuildValue("l"' <client folder>` (Windows: `findstr /s /n /c:"Py_BuildValue(\"l\"" <client folder>\*.cpp`) finds no pointer any more. In the running client, open and close
 several windows and dialogs in a row; a crash at once on x64 means one site was missed.
 
 ## Step: build
@@ -225,6 +226,12 @@ several windows and dialogs in a row; a crash at once on x64 means one site was 
 
     cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
     cmake --build build -j8
+
+On Windows, `CMAKE_BUILD_TYPE` is ignored by the Visual Studio generators; use `cmake --build build --config Release --parallel 8`.
+With Ninja, open an "x64 Native Tools" prompt first and add `-G Ninja`.
+
+The offline tests of `client-native/` (`ctest`) on Windows: the platform-only build registers none (its tests need POSIX);
+configure with `-DM2N_RENDER=ON -DM2N_RENDER_SDL3GPU=OFF` to get the `ff_translator` test.
 
 **Check.** The window opens, the server list appears, login works against your server from the server guide.
 

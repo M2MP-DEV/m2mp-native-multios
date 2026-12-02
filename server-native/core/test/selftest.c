@@ -248,6 +248,200 @@ static void test_signal(void)
     remove(crash_file);
 }
 
+#else /* M2_OS_WINDOWS */
+
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+
+/* Connected TCP pair over the loopback interface; Windows has no socketpair. */
+static int tcp_pair(SOCKET out[2])
+{
+    SOCKET l = socket(AF_INET, SOCK_STREAM, 0);
+    SOCKET a = socket(AF_INET, SOCK_STREAM, 0);
+    SOCKET b = INVALID_SOCKET;
+    struct sockaddr_in addr;
+    int len = (int) sizeof(addr);
+    int ok = 0;
+
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (l != INVALID_SOCKET && a != INVALID_SOCKET && bind(l, (struct sockaddr *) &addr, sizeof(addr)) == 0
+        && listen(l, 1) == 0 && getsockname(l, (struct sockaddr *) &addr, &len) == 0
+        && connect(a, (struct sockaddr *) &addr, sizeof(addr)) == 0) {
+        b = accept(l, NULL, NULL);
+        ok = b != INVALID_SOCKET;
+    }
+    if (l != INVALID_SOCKET)
+        closesocket(l);
+    if (!ok) {
+        if (a != INVALID_SOCKET)
+            closesocket(a);
+        return -1;
+    }
+    out[0] = a;
+    out[1] = b;
+    return 0;
+}
+
+static void test_poll(void)
+{
+    SOCKET sv[2];
+    int n, i;
+    int ev = 0;
+    char c = 'x';
+    int marker = 7;
+    m2_poll *p = m2_poll_new(65536); /* also starts Winsock */
+
+    CHECK(p != NULL);
+    if (!p)
+        return;
+    CHECK(tcp_pair(sv) == 0);
+
+    /* nothing registered: waiting just runs out the timeout */
+    CHECK(m2_poll_wait(p, 1000) == 0);
+
+    m2_poll_add(p, (int) sv[0], &marker, M2_POLL_READ, 0);
+    CHECK(m2_poll_wait(p, 0) == 0);
+    CHECK(send(sv[1], &c, 1, 0) == 1);
+    n = m2_poll_wait(p, 1000000);
+    CHECK(n == 1);
+    CHECK(m2_poll_event_fd(p, 0) == (int) sv[0]);
+    CHECK(m2_poll_event_data(p, 0) == &marker);
+    CHECK(m2_poll_check(p, (int) sv[0], 0) == M2_POLL_READ);
+    CHECK(m2_poll_check(p, (int) sv[1], 0) == 0);
+    m2_poll_clear_event(p, (int) sv[0], 0);
+    CHECK(m2_poll_check(p, (int) sv[0], 0) == 0);
+    CHECK(m2_poll_buffer_space(p, (int) sv[0]) > 0);
+    CHECK(recv(sv[0], &c, 1, 0) == 1);
+
+    /* one-shot write interest reports once */
+    m2_poll_add(p, (int) sv[0], &marker, M2_POLL_WRITE, 1);
+    n = m2_poll_wait(p, 1000000);
+    for (i = 0; i < n; ++i)
+        if (m2_poll_check(p, (int) sv[0], (unsigned) i) == M2_POLL_WRITE) {
+            ev = 1;
+            CHECK(m2_poll_buffer_space(p, (int) sv[0]) > 0);
+        }
+    CHECK(ev == 1);
+    n = m2_poll_wait(p, 0);
+    for (i = 0; i < n; ++i)
+        CHECK(m2_poll_check(p, (int) sv[0], (unsigned) i) != M2_POLL_WRITE);
+
+    /* peer close reports end of file */
+    closesocket(sv[1]);
+    n = m2_poll_wait(p, 1000000);
+    ev = 0;
+    for (i = 0; i < n; ++i)
+        if (m2_poll_check(p, (int) sv[0], (unsigned) i) == M2_POLL_EOF)
+            ev = 1;
+    CHECK(ev == 1);
+
+    m2_poll_remove(p, (int) sv[0]);
+    CHECK(m2_poll_wait(p, 0) == 0);
+    closesocket(sv[0]);
+
+    /* a failed connect reports an end-of-file style event, not silence */
+    {
+        SOCKET s = socket(AF_INET, SOCK_STREAM, 0);
+        SOCKET l = socket(AF_INET, SOCK_STREAM, 0);
+        struct sockaddr_in addr;
+        int len = (int) sizeof(addr);
+        u_long nb = 1;
+
+        memset(&addr, 0, sizeof(addr));
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        bind(l, (struct sockaddr *) &addr, sizeof(addr));
+        getsockname(l, (struct sockaddr *) &addr, &len);
+        closesocket(l); /* the port is now closed */
+        ioctlsocket(s, FIONBIO, &nb);
+        connect(s, (struct sockaddr *) &addr, sizeof(addr));
+        m2_poll_add(p, (int) s, NULL, M2_POLL_WRITE, 1);
+        n = m2_poll_wait(p, 5000000);
+        ev = 0;
+        for (i = 0; i < n; ++i)
+            if (m2_poll_check(p, (int) s, (unsigned) i) != 0)
+                ev = 1;
+        CHECK(ev == 1);
+        m2_poll_remove(p, (int) s);
+        closesocket(s);
+    }
+
+    /* a listening socket becoming readable is not an end of file */
+    {
+        SOCKET l = socket(AF_INET, SOCK_STREAM, 0);
+        SOCKET c1 = socket(AF_INET, SOCK_STREAM, 0);
+        struct sockaddr_in addr;
+        int len = (int) sizeof(addr);
+
+        memset(&addr, 0, sizeof(addr));
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        bind(l, (struct sockaddr *) &addr, sizeof(addr));
+        listen(l, 1);
+        getsockname(l, (struct sockaddr *) &addr, &len);
+        m2_poll_add(p, (int) l, NULL, M2_POLL_READ, 0);
+        connect(c1, (struct sockaddr *) &addr, sizeof(addr));
+        n = m2_poll_wait(p, 1000000);
+        CHECK(n == 1 && m2_poll_check(p, (int) l, 0) == M2_POLL_READ);
+        m2_poll_remove(p, (int) l);
+        closesocket(c1);
+        closesocket(l);
+    }
+    m2_poll_delete(p);
+}
+
+static m2_sem sem_work, sem_done;
+static volatile LONG produced;
+
+static DWORD WINAPI consumer(LPVOID arg)
+{
+    int i;
+
+    (void) arg;
+    for (i = 0; i < 100; ++i) {
+        m2_sem_wait(&sem_work);
+        InterlockedIncrement(&produced);
+        m2_sem_post(&sem_done, 1);
+    }
+    return 0;
+}
+
+static void test_sem(void)
+{
+    HANDLE t;
+    int i;
+
+    CHECK(m2_sem_init(&sem_work, 0) == 0);
+    CHECK(m2_sem_init(&sem_done, 0) == 0);
+    CHECK(m2_sem_trywait(&sem_work) == 1);
+    t = CreateThread(NULL, 0, consumer, NULL, 0, NULL);
+    CHECK(t != NULL);
+    for (i = 0; i < 100; ++i)
+        m2_sem_post(&sem_work, 1);
+    for (i = 0; i < 100; ++i)
+        CHECK(m2_sem_wait(&sem_done) == 0);
+    WaitForSingleObject(t, INFINITE);
+    CloseHandle(t);
+    CHECK(produced == 100);
+    m2_sem_close(&sem_work);
+    CHECK(m2_sem_wait(&sem_work) == 1);
+    m2_sem_destroy(&sem_work);
+    m2_sem_destroy(&sem_done);
+}
+
+static void test_signal(void)
+{
+    m2_signal_config cfg;
+
+    memset(&cfg, 0, sizeof(cfg));
+    CHECK(m2_signal_install(&cfg) == 0); /* documented no-op on Windows */
+    m2_signal_timer_enable(5);
+    m2_signal_timer_disable();
+}
+
 #endif
 
 int main(void)
@@ -260,6 +454,10 @@ int main(void)
 #if defined(M2NATIVE_TEST_ALIASES)
     test_aliases();
 #endif
+    test_sem();
+    test_signal();
+#else
+    test_poll();
     test_sem();
     test_signal();
 #endif

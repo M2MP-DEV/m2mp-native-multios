@@ -3,8 +3,8 @@
  * Readiness polling with the semantics of the fdwatch interface used by
  * MMO game servers: one event record per (descriptor, direction), level
  * triggered, optional one-shot write interest, per-descriptor client data.
- * Backends: kqueue (macOS, BSD), epoll (Linux). WSAPoll (Windows) is declared
- * through M2_POLL_WSAPOLL only; the Windows build currently has no backend.
+ * Backends: kqueue (macOS, BSD), epoll (Linux), WSAPoll (Windows). On Windows the
+ * descriptors are SOCKET handles cast to int and nfiles must exceed the highest handle value.
  */
 #ifndef M2NATIVE_POLL_H
 #define M2NATIVE_POLL_H

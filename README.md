@@ -4,16 +4,16 @@ Native build and run tooling for Metin2-style servers and clients on macOS, Linu
 
 ## Status
 
-Pre-release, version 0.1.0. "Tested" means the tests in this repository pass on that system; "not verified" means
+Pre-release, version 0.1.1. "Tested" means the tests in this repository pass on that system; "not verified" means
 nobody has built or run it there yet.
 
 | Component | macOS | Linux | Windows |
 |---|---|---|---|
-| `server-native/core/` – event loop (kqueue, epoll, poll), semaphore, signals and crash report, MD5 for servers of the classic engine family | built, tested | built, tested (x86_64, arm64) | not built (no WSAPoll backend yet) |
+| `server-native/core/` – event loop (kqueue, epoll, poll), semaphore, signals and crash report, MD5 for servers of the classic engine family | built, tested | built, tested (x86_64, arm64) | built, tested (MSVC x64 and x86, WSAPoll backend, `m2native_selftest`); MD5 engine aliases not verified |
 | `server-native/stack/` – `stackctl`, a process and MariaDB supervisor (Python 3, standard library only) | tested | tested | not supported (POSIX processes) |
 | `reference/2.2.16/` – one worked server adaptation: file list, six small engine edits as patches, replacement files, `prepare_source.py` | scripts tested; patches checked against the release files they target | not verified | not verified |
-| `client-native/platform`, `client-native/wincompat` – platform layer (Win32 and SDL3 backends) and Windows compatibility headers for macOS and Linux | built in a full client, offline tests | not verified | not verified |
-| `client-native/render` – render hardware interface with SDL3 GPU (Metal, Vulkan, Direct3D 12) and Direct3D 11 backends, a Direct3D 9 bridge, the fixed-function uber-shader and its shader pack tool | built in a full client, translator test | not verified | not verified |
+| `client-native/platform`, `client-native/wincompat` – platform layer (Win32 and SDL3 backends) and Windows compatibility headers for macOS and Linux | built in a full client, offline tests | not verified | platform layer (Win32 backend) built with MSVC x64; SDL3 backend and wincompat tests not verified |
+| `client-native/render` – render hardware interface with SDL3 GPU (Metal, Vulkan, Direct3D 12) and Direct3D 11 backends, a Direct3D 9 bridge, the fixed-function uber-shader and its shader pack tool | built in a full client, translator test | not verified | Direct3D 11 backend built with MSVC x64, translator test passes; SDL3 GPU not verified |
 | `client-native/audio` – sound engine on miniaudio with Ogg Vorbis and Ogg Opus | built in a full client | not verified | not verified |
 | `client-native/trees` – SpeedTreeRT Lite on converted `.m2tree` files and the converter | built with your own SpeedTreeRT header; off by default | not verified | converter needs the SpeedTreeRT SDK |
 | `tools/fetch_deps.py`, `third_party/deps.tsv` – free third-party libraries with pinned version and SHA-256 | tested | not verified | not verified |

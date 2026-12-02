@@ -6,12 +6,22 @@
 #include <stdlib.h>
 #include <string.h>
 
-#if defined(M2_POLL_KQUEUE) || defined(M2_POLL_EPOLL)
+#if defined(M2_POLL_KQUEUE) || defined(M2_POLL_EPOLL) || defined(M2_POLL_WSAPOLL)
 
+#if defined(M2_POLL_WSAPOLL)
+/* Windows: descriptors are SOCKET handles passed as int. Winsock hands out small handle values (multiples of 4),
+ * so nfiles must be larger than the highest socket handle in use; larger values are reported as out of range. */
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#else
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <sys/types.h>
 #include <unistd.h>
+#endif
 
 #if defined(M2_POLL_KQUEUE)
 #include <sys/event.h>
@@ -41,6 +51,10 @@ struct m2_poll {
 #if defined(M2_POLL_EPOLL)
     unsigned int *armed;
     struct epoll_event *raw;
+#elif defined(M2_POLL_WSAPOLL)
+    WSAPOLLFD *pfds;    /* compact list of the descriptors with interest */
+    int npfds;
+    int *slot;          /* fd -> index in pfds, -1 if not listed */
 #else
     struct kevent *raw;
 #endif
@@ -80,6 +94,18 @@ static void push_event(m2_poll *p, int fd, int filter, int eof, int data)
 }
 
 /* Free space in the send buffer as the kernel sees it right now. */
+#if defined(M2_POLL_WSAPOLL)
+/* Winsock cannot tell how much of the send buffer is in use; the buffer size is the upper bound. */
+static int send_space(int fd)
+{
+    int sndbuf = 0;
+    int len = (int) sizeof(sndbuf);
+
+    if (getsockopt((SOCKET) fd, SOL_SOCKET, SO_SNDBUF, (char *) &sndbuf, &len) != 0)
+        return 0;
+    return sndbuf > 0 ? sndbuf : 0;
+}
+#else
 static int send_space(int fd)
 {
     int sndbuf = 0;
@@ -99,6 +125,7 @@ static int send_space(int fd)
 #endif
     return sndbuf > queued ? sndbuf - queued : 0;
 }
+#endif
 
 /* ---- backend ---- */
 
@@ -170,6 +197,121 @@ static int backend_wait(m2_poll *p, long long timeout_us)
         }
         if (filter)
             push_event(p, fd, filter, eof, data);
+    }
+    return 0;
+}
+
+#elif defined(M2_POLL_WSAPOLL)
+
+static int backend_open(m2_poll *p)
+{
+    WSADATA wsa;
+
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0)
+        return -1;
+    p->handle = 0; /* marks Winsock as started, see backend_close */
+    p->pfds = (WSAPOLLFD *) calloc((size_t) p->nfiles, sizeof(WSAPOLLFD));
+    p->slot = (int *) malloc(sizeof(int) * (size_t) p->nfiles);
+    if (p->slot)
+        memset(p->slot, 0xff, sizeof(int) * (size_t) p->nfiles);
+    return (p->pfds && p->slot) ? 0 : -1;
+}
+
+static void backend_close(m2_poll *p)
+{
+    free(p->pfds);
+    free(p->slot);
+    if (p->handle == 0)
+        WSACleanup();
+}
+
+/* Drops fd from the list (swap with the last entry). */
+static void backend_unlist(m2_poll *p, int fd)
+{
+    int at = p->slot[fd];
+
+    if (at < 0)
+        return;
+    p->npfds--;
+    if (at != p->npfds) {
+        p->pfds[at] = p->pfds[p->npfds];
+        p->slot[(int) p->pfds[at].fd] = at;
+    }
+    p->slot[fd] = -1;
+}
+
+static void backend_update(m2_poll *p, int fd, int oldrw, int newrw, int oneshot)
+{
+    SHORT want = 0;
+
+    (void) oldrw;
+    (void) oneshot; /* dropped by m2_poll_wait */
+    if (newrw & M2_POLL_READ)
+        want |= POLLRDNORM;
+    if (newrw & M2_POLL_WRITE)
+        want |= POLLWRNORM; /* POLLHUP must not be requested, WSAPoll rejects it; it is reported anyway */
+    if (!want) {
+        backend_unlist(p, fd);
+        return;
+    }
+    if (p->slot[fd] < 0) {
+        p->slot[fd] = p->npfds;
+        p->pfds[p->npfds].fd = (SOCKET) fd;
+        p->npfds++;
+    }
+    p->pfds[p->slot[fd]].events = want;
+    p->pfds[p->slot[fd]].revents = 0;
+}
+
+/* 1 if a readable socket has been closed by the peer: Winsock reports a plain FIN as readable only. */
+static int peer_closed(int fd)
+{
+    char c;
+    int n = recv((SOCKET) fd, &c, 1, MSG_PEEK);
+    int err;
+
+    if (n > 0)
+        return 0;
+    if (n == 0)
+        return 1;
+    err = WSAGetLastError();
+    /* a listening socket is "readable" for a pending connection and cannot be peeked */
+    return !(err == WSAEWOULDBLOCK || err == WSAENOTCONN || err == WSAEMSGSIZE || err == WSAEINVAL);
+}
+
+static int backend_wait(m2_poll *p, long long timeout_us)
+{
+    int ms = timeout_us < 0 ? -1 : (timeout_us > 2000000000LL * 1000 ? 2000000000 : (int) ((timeout_us + 999) / 1000));
+    int n, i;
+
+    if (p->npfds == 0) {
+        /* WSAPoll fails with WSAEINVAL on an empty list: just wait out the timeout */
+        Sleep(ms < 0 ? INFINITE : (DWORD) ms);
+        return 0;
+    }
+    n = WSAPoll(p->pfds, (ULONG) p->npfds, ms);
+    if (n == SOCKET_ERROR) {
+        errno = WSAGetLastError() == WSAEINTR ? EINTR : EINVAL;
+        return -1;
+    }
+    for (i = 0; i < p->npfds && n > 0; ++i) {
+        SHORT rev = p->pfds[i].revents;
+        int fd = (int) p->pfds[i].fd;
+        int eof;
+
+        if (!rev)
+            continue;
+        n--;
+        if (fd < 0 || fd >= p->nfiles)
+            continue;
+        /* POLLERR/POLLHUP/POLLNVAL cover failed connects and resets */
+        eof = (rev & (POLLERR | POLLHUP | POLLNVAL)) != 0;
+        if (!eof && (rev & POLLRDNORM) && (p->interest[fd] & M2_POLL_READ))
+            eof = peer_closed(fd);
+        if ((p->interest[fd] & M2_POLL_READ) && (rev & (POLLRDNORM | POLLERR | POLLHUP | POLLNVAL)))
+            push_event(p, fd, M2_POLL_READ, eof, 0);
+        if ((p->interest[fd] & M2_POLL_WRITE) && (rev & (POLLWRNORM | POLLERR | POLLHUP | POLLNVAL)))
+            push_event(p, fd, M2_POLL_WRITE, eof, send_space(fd));
     }
     return 0;
 }
@@ -323,6 +465,8 @@ void m2_poll_forget(m2_poll *p, int fd)
         epoll_ctl(p->handle, EPOLL_CTL_DEL, fd, NULL);
         p->armed[fd] = 0;
     }
+#elif defined(M2_POLL_WSAPOLL)
+    backend_unlist(p, fd);
 #endif
     p->client_data[fd] = NULL;
     p->interest[fd] = 0;
@@ -412,7 +556,7 @@ int m2_poll_buffer_space(m2_poll *p, int fd)
     return send_space(fd);
 }
 
-#else /* no backend: Windows (WSAPoll) is not implemented yet */
+#else /* no backend for this platform: every call fails or does nothing */
 
 m2_poll *m2_poll_new(int nfiles) { (void) nfiles; return NULL; }
 void m2_poll_delete(m2_poll *p) { (void) p; }
