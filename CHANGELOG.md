@@ -13,8 +13,6 @@ Pre-release. The server core now also builds and passes its self test on Windows
 - Server core on Windows: socket waiting through WSAPoll (compact descriptor list, failed connects and resets reported as end of file, peer close detected). The self test now runs poll, semaphore and signal checks on Windows too, and the CI job `server-core-windows` is required.
 
 ### Fixed
-- CI: the client job on Linux installs the X11, Wayland and sound development files SDL3 needs.
-- CI: the server job installs MariaDB on Linux; the stackctl database test skips cleanly when no MariaDB install-db is found (a MySQL server alone is not enough).
 - `docs/integrate-client.md`: Windows notes (Python launcher, CMake generators, running ctest on Windows).
 
 ## [0.1.0] - 2026-12-02
@@ -30,3 +28,7 @@ Pre-release. Built and tested on macOS; Linux and Windows are partly verified, s
 - Integration guides `docs/integrate-server.md` and `docs/integrate-client.md`.
 - `tests/build_client.sh` (client side against the pinned free libraries) and `tools/check_tree.py` (release check: no proprietary SDK files, no binaries, licence lines, pinned dependencies).
 - CI (`.github/workflows/ci.yml`): server side on Linux and macOS, reference scripts on Windows, client side on macOS and the tree check as required jobs; server core on Windows and client side on Linux and Windows as visible, non-blocking jobs.
+
+### Fixed
+- CI: the client job on Linux installs the X11, Wayland and sound development files SDL3 needs.
+- CI: the server job installs MariaDB on Linux; the stackctl database test skips cleanly when no MariaDB install-db is found (a MySQL server alone is not enough).
