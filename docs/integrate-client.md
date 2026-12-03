@@ -29,13 +29,34 @@ clock, paths, settings, sockets, worker thread). Every step has four parts: what
 | Graphics | Direct3D 9. Clients on Direct3D 8 are not supported: there is no bridge for them. |
 | Scripts | Python 2.7 embedded in the client. Clients on Python 2.2 are not supported. |
 | Language | C++17 or later for the layer (C++20 in the M2MP client); SDL3 for the SDL3 backend; `stb_image.h` on the include path of the platform target (CMake: `M2N_STB_INCLUDE_DIR`). The layer and the headers are in `client-native/` (`platform/`, `wincompat/`); its `CMakeLists.txt` builds the targets `m2native::platform` and `m2native::wincompat` and documents its inputs. |
-| Windows types | On macOS and Linux the client's `windows.h` and DirectX includes are answered by the compatibility headers in `client-native/wincompat/include`, placed first on the include path of every target that needs them (CMake: link `m2native::wincompat`). |
-| Free libraries | `python3 tools/fetch_deps.py --dest deps`, then pass `M2N_MINIAUDIO_DIR=deps/miniaudio`, `M2N_XIPH_DIR=deps/xiph`, `M2N_STB_INCLUDE_DIR=deps/stb`; build SDL3 from `deps/SDL3-3.2.30` or use a system SDL3 3.2. |
-| Tools | CMake 3.25 or later, Python 3.12 or later. On Windows: Visual Studio (tested: 18) with the C++ workload; run CMake with the Ninja generator from an "x64 Native Tools" prompt (or after `vcvars64.bat`), or use the Visual Studio generator, and pass `--config Release` to `cmake --build`. |
+| Windows types | On macOS and Linux the client's `windows.h` and DirectX includes are answered by the compatibility headers in `client-native/wincompat/include`, placed first on the include path of every target that needs them (CMake: link `m2native::wincompat`). Its `d3dx9.h` declares only the few D3DX names outside the maths (filters, buffer and mesh interfaces, `D3DXGetFVFVertexSize`, `D3DXLoadSurfaceFromSurface`); the maths types (`D3DXVECTOR3`, `D3DXMATRIX`, ...) come from your own maths header, which defines `__D3DX9MATH_H__` and is included first or reachable as `<d3dx9math.h>`. No DirectX SDK header is needed outside Windows. |
+| Free libraries | `python3 tools/fetch_deps.py --dest deps`, then pass `M2N_MINIAUDIO_DIR=deps/miniaudio`, `M2N_XIPH_DIR=deps/xiph`, `M2N_STB_INCLUDE_DIR=deps/stb`; build SDL3 from `deps/SDL3-3.2.30` (as a static library: `-DSDL_SHARED=OFF -DSDL_STATIC=ON`, as `tests/build_client.sh` does, so the client needs no SDL3 next to it) or use a system SDL3 3.2. |
+| Tools | CMake 3.25 or later, Python 3.12 or later. On Windows: Visual Studio 2026 (version 18, tested) with the C++ workload; run CMake with the Ninja generator from an "x64 Native Tools" prompt (or after `vcvars64.bat`), or use the Visual Studio generator, and pass `--config Release` to `cmake --build`. |
 
-Run `python3 tools/scan_source.py <client source folder>` first (on Windows `py -3` or `python` in place of `python3`; the
-`python3` of the Microsoft Store is only a stub). Its `windows`, `directx` and `include` hits show where
-steps EC1 to EC10 will land. A Direct3D 8 header (`d3d8.h`) in the list means the client is out of scope.
+On Windows use `py -3` or `python` in place of `python3` in the commands below; the `python3` of the Microsoft Store is
+only a stub.
+
+## Step 0: try the layer alone, survey the tree
+
+**What.** See the layer work on this machine before it meets your client, and find the places the later steps touch.
+
+**Where.** `examples/platform-demo/` of this project, then your client source folder.
+
+**How.** Build and run the demo as its README describes: one window with its events on the console, clock, folders,
+settings, a worker thread and a TCP echo through `Platform::Net`, all from `m2native::platform` linked the way your
+client will link it. Then scan your source:
+
+    python3 tools/scan_source.py <client source folder> --write-known client-known.tsv
+
+Each hit is printed as `file:line: [category] text  in function` (categories `windows`, `directx`, `include`, `bsd` and
+`packed`). The `windows`, `directx` and `include` hits show where steps EC1 to EC10 land. A Direct3D 8 header
+(`d3d8.h`) in the list means the client is out of scope. `client-known.tsv` keeps the places found now (file, category,
+match and count, no source text); while you work through the steps,
+`python3 tools/scan_source.py <client source folder> --known client-known.tsv` lists only places that are new, for
+example from a merge, and ends with status 1 when there are any. No DirectX SDK header is needed as input.
+
+**Check.** `ctest --test-dir build/platform-demo` ends with `platform-demo ok`; the scan's last line lists the counts per
+category.
 
 ## Step EC1: file list
 
@@ -105,8 +126,9 @@ setting is still there after a restart.
 **Where.** The network stream class (search for `closesocket`, `ioctlsocket`, `WSAGetLastError`, `WSAStartup`).
 
 **How.** `Platform::Net` offers `Startup`, `Cleanup`, `OpenTcp` (non-blocking), `ConnectStart`, `ConnectSucceeded`, `Send`,
-`Recv`, `Close`, `Wait` and `LastErrorWouldBlock`. Replace each Winsock call with the one of the same meaning; the packet
-code above them does not change.
+`Recv`, `Close`, `Wait` and `LastErrorWouldBlock`, and `Ipv4Address` for the address of a dotted IPv4 text and a port.
+Replace each Winsock call with the one of the same meaning; the packet code above them does not change.
+`examples/platform-demo/main.cpp` (`Echo`) shows a complete non-blocking connect, send and receive.
 
 **Check.** The client connects to the server, shows the login screen and reaches the character selection.
 
@@ -118,7 +140,7 @@ code above them does not change.
 `CGraphicDevice`).
 
 **How.** Build with `M2N_RENDER=ON` and link `m2native::d3d9bridge` into the library that holds the device class. In the
-function that calls `Direct3DCreate9Ex`, take the interface from the bridge instead, under a switch of your build (the
+function that calls `Direct3DCreate9Ex`, take the interface from the bridge instead, behind a build option of your own (the
 M2MP client uses `M2_RENDER_SDLGPU`):
 
     #ifdef M2_RENDER_SDLGPU
@@ -129,8 +151,8 @@ M2MP client uses `M2_RENDER_SDLGPU`):
 
 `CreateDeviceEx` on that interface opens the GPU device on the layer's window: Metal on macOS, Vulkan on Linux,
 Direct3D 12 on Windows. Fixed-function state is translated into constants of one uber-shader; compile the shader pack
-once with `render/shaders/build_shaders.py --out <client folder>/shaders` (formats in `render/shaders/README.md`).
-Optional calls of the bridge: `m2d3d9::BeginWorld`/`EndWorld` around the 3D scene (resolution scaling and sharpening)
+once with `client-native/render/shaders/build_shaders.py --out <client folder>/shaders` (formats in `render/shaders/README.md`).
+Optional calls to the bridge: `m2d3d9::BeginWorld`/`EndWorld` around the 3D scene (resolution scaling and sharpening)
 and the sun-shadow functions declared in the same header. Vertex and pixel shaders of the client itself, cube and volume
 textures are not covered; the bridge logs each unsupported call once.
 
@@ -147,7 +169,16 @@ arguments (search for `PyArg_ParseTuple` and `PyTuple_GetLong`).
 **How.** Link the static `python2.7` library and add its include folder (`pyconfig.h` of the target). Point
 `PYTHONHOME` or the module search path at the folder with the standard library files. Keep `Py_NoSiteFlag` if your client
 did. On 64-bit systems `long` is 8 bytes on Linux and macOS but 4 on Windows; take integers from tuples through functions
-of fixed meaning (see step W2). The build script for the static interpreter is not part of this repository yet.
+of fixed meaning (see step W2).
+
+On macOS and Linux, `python3 tools/fetch_deps.py --dest deps --only Python` fetches the unchanged python.org release
+2.7.17 and `client-native/python27/build_python27.sh deps/python27/Python-2.7.17 <out>` builds it: `<out>/lib/libpython2.7.a`,
+`<out>/include`, the standard library in `<out>/lib/python2.7` and the system libraries to link in
+`<out>/lib/link-libs.txt`; ship `<out>/LICENSE-Python-2.7.txt` with the program. The zlib headers must be installed
+(Debian and Ubuntu `zlib1g-dev`, Fedora `zlib-devel`). The built-in modules are those of the Windows build; the script ends with a self test that
+imports each of them. Three copied headers are changed for engines written against the Windows headers (`BYTE` as a
+type, no `snprintf` macro, `mod_ty` in `symtable.h`). On macOS the library targets `MACOSX_DEPLOYMENT_TARGET`
+(default 13.0). On Windows use the release's own `PCbuild` projects.
 
 **Check.** The client's first script runs and `import` of the client's own modules succeeds; the login screen is the proof.
 
@@ -160,7 +191,7 @@ MP3 and FLAC).
 and the project of the Miles library.
 
 **How.** Build with `M2N_AUDIO=ON` and link `m2native::audio`. Keep the public functions of your sound manager and
-replace their bodies with calls of `m2audio::Engine` (`audio/AudioEngine.h`): one engine object, buses for music,
+replace their bodies with calls to `m2audio::Engine` (`audio/AudioEngine.h`): one engine object, buses for music,
 effects, voice and interface, `Play` with `PlayParams` for 2D and 3D sounds, `SetListener` for the camera. `Init` takes
 a reader callback that loads a file from your packs; the engine never opens files itself. Remove `mss.h`, the
 Miles import library and the DLL from the project.
@@ -240,9 +271,10 @@ configure with `-DM2N_RENDER=ON -DM2N_RENDER_SDL3GPU=OFF` to get the `ff_transla
 | Message | Cause | Remedy |
 |---|---|---|
 | `windows.h` or `d3d9.h` not found | Compatibility include folder missing | Link `m2native::wincompat`, or put `client-native/wincompat/include` first on the include path of every target. |
+| `d3dx9math.h` not found | A file includes `<d3dx9.h>` before your maths header | Include the maths header first, or put a `d3dx9math.h` that includes it on the include path (in a folder of its own, so `<math.h>` never resolves to it on case-insensitive file systems). |
 | Undefined `Platform::...` | The layer is not linked into that target | Link it into the library with the application class and the executable. |
 | Text fields show wrong letters | Code page or IME path still assumed | Take UTF-8 from `TextInput` and convert once, in the IME class. |
 | Crash on x64 in a script call | A pointer went through a 32-bit integer | Step W2. |
-| Black screen, log names a missing shader pack | `shaders/` not next to the executable | Run `render/shaders/build_shaders.py` (step EC6). |
+| Black screen, log names a missing shader pack | `shaders/` not next to the executable | Run `client-native/render/shaders/build_shaders.py` (step EC6). |
 | `M2N_TREES needs M2N_SPEEDTREE_INCLUDE_DIR` | Trees switched on without your SDK header | Point it at your `SpeedTreeRT.h`, or leave `M2N_TREES` off. |
 | `M2N_AUDIO needs M2N_MINIAUDIO_DIR and M2N_XIPH_DIR` | Free libraries not fetched | `tools/fetch_deps.py --dest deps`. |

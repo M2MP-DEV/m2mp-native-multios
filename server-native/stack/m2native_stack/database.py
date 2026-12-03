@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: MIT
 """A private MariaDB of the stack: its folders, configuration, first start, password, dump and import.
 
-The instance listens on 127.0.0.1 and a socket in the instance folder only. The root password is made at the first
-start, kept in secrets/root.cnf (mode 600) and never printed or put on a command line.
+The instance listens on 127.0.0.1 and (not on Windows) a socket in the instance folder only. The root password is made
+at the first start, kept in secrets/root.cnf (mode 600) and never printed or put on a command line.
 """
 import gzip
 import os
@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import sys
 
+from . import osdeps
 from .config import Service
 from .procs import wait_until
 
@@ -36,11 +37,19 @@ def _search_dirs(basedir):
 
 def find_binary(names, basedir=""):
     for directory in _search_dirs(basedir):
-        for name in names:
+        for name in osdeps.program_names(names):
             path = os.path.join(directory, name)
             if os.path.isfile(path) and os.access(path, os.X_OK):
                 return path
     raise DatabaseError(f"cannot find {' or '.join(names)}; set database.basedir or M2NATIVE_MARIADB_BASEDIR")
+
+
+def check_server_user(options):
+    """MariaDB refuses to start as root unless its configuration names the account to run under; say so before the
+    start instead of waiting for a database that never comes up."""
+    if osdeps.running_as_root() and not any(re.match(r"\s*user\s*=", o) for o in options):
+        raise DatabaseError("MariaDB does not start as root: run stackctl as a normal user, or name the account in "
+                            "database.options, for example \"user=mysql\"")
 
 
 class Database:
@@ -62,11 +71,13 @@ class Database:
         return os.path.dirname(os.path.dirname(os.path.realpath(self.server_path())))
 
     def write_config(self):
+        check_server_user(self.settings.options)
         os.makedirs(os.path.dirname(self.config), exist_ok=True)
         os.makedirs(os.path.dirname(self.socket), exist_ok=True)
-        lines = ["[mysqld]", f"basedir={self.basedir()}", f"datadir={self.data}", f"port={self.settings.port}",
-                 "bind-address=127.0.0.1", f"socket={self.socket}",
-                 f"pid-file={self.stack.path('run', 'mariadbd.pid')}", "skip-name-resolve",
+        p = osdeps.config_path
+        lines = ["[mysqld]", f"basedir={p(self.basedir())}", f"datadir={p(self.data)}", f"port={self.settings.port}",
+                 "bind-address=127.0.0.1", f"socket={p(self.socket)}",
+                 f"pid-file={p(self.stack.path('run', 'mariadbd.pid'))}", "skip-name-resolve",
                  "character-set-server=utf8mb4", "collation-server=utf8mb4_general_ci"]
         lines += self.settings.options
         with open(self.config, "w") as f:
@@ -78,20 +89,24 @@ class Database:
                        restart="never", stop_timeout=60)
 
     # -- clients -------------------------------------------------------------------------------------------------
+    def _connection(self):
+        return osdeps.connection(self.socket, self.settings.port)
+
     def _client_args(self, program):
+        """The client as root on the private instance; the password comes from the secrets file only."""
         args = [program]
         if os.path.exists(self.password_file):
             args.append(f"--defaults-extra-file={self.password_file}")
         else:
-            args += ["--user=root", f"--socket={self.socket}"]
-        return args
+            args.append("--user=root")
+        return args + self._connection()[0]
 
     def is_ready(self):
         try:
             client = find_binary(CLIENT_NAMES, self.settings.basedir)
         except DatabaseError:
             return False
-        result = subprocess.run(self._client_args(client) + ["--protocol=socket", "--connect-timeout=2", "-e", "SELECT 1"],
+        result = subprocess.run(self._client_args(client) + ["--connect-timeout=2", "-e", "SELECT 1"],
                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         return result.returncode == 0
 
@@ -109,9 +124,8 @@ class Database:
         self.write_config()
         os.makedirs(self.data, exist_ok=True)
         installer = find_binary(INSTALL_NAMES, self.settings.basedir)
-        result = subprocess.run([installer, f"--defaults-file={self.config}", f"--basedir={self.basedir()}",
-                                 f"--datadir={self.data}", "--auth-root-authentication-method=normal", "--skip-test-db"],
-                                cwd=self.stack.root, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        command = osdeps.install_command(installer, self.config, self.basedir(), self.data, self.settings.port)
+        result = subprocess.run(command, cwd=self.stack.root, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         log.write(result.stdout)
         if result.returncode != 0:
             shutil.rmtree(self.data, ignore_errors=True)
@@ -122,22 +136,20 @@ class Database:
         """Gives root a new password, kept in the secrets file; the password goes through stdin only."""
         password = secrets.token_urlsafe(24)
         client = find_binary(CLIENT_NAMES, self.settings.basedir)
-        statement = f"ALTER USER 'root'@'localhost' IDENTIFIED BY '{password}'; FLUSH PRIVILEGES;\n"
-        result = subprocess.run([client, "--user=root", f"--socket={self.socket}", "--protocol=socket"], input=statement.encode(),
+        statement = root_password_sql(password)
+        result = subprocess.run([client, "--user=root"] + self._connection()[0], input=statement.encode(),
                                 stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         if result.returncode != 0:
             raise DatabaseError("cannot set the root password: " + result.stderr.decode("utf-8", "replace").strip())
         os.makedirs(os.path.dirname(self.password_file), exist_ok=True)
-        descriptor = os.open(self.password_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(descriptor, "w") as f:
-            f.write(f"[client]\nuser=root\npassword={password}\nsocket={self.socket}\n")
-        os.chmod(self.password_file, 0o600)
+        lines = ["[client]", "user=root", f"password={password}"] + self._connection()[1]
+        osdeps.write_private(self.password_file, "\n".join(lines) + "\n")
 
     # -- dump and import -----------------------------------------------------------------------------------------
     def dump(self, target):
         dumper = find_binary(DUMP_NAMES, self.settings.basedir)
         command = [dumper, f"--defaults-extra-file={self.password_file}", "--all-databases", "--single-transaction",
-                   "--routines", "--events", "--protocol=socket"]
+                   "--routines", "--events"] + self._connection()[0]
         process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         opener = gzip.open if target.endswith(".gz") else open
         with opener(target, "wb") as out:
@@ -151,7 +163,7 @@ class Database:
     def create_database(self, name):
         client = find_binary(CLIENT_NAMES, self.settings.basedir)
         statement = f"CREATE DATABASE IF NOT EXISTS `{name}` CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci;\n"
-        result = subprocess.run(self._client_args(client) + ["--protocol=socket"], input=statement.encode(),
+        result = subprocess.run(self._client_args(client), input=statement.encode(),
                                 stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         if result.returncode != 0:
             raise DatabaseError(f"cannot create database {name}: " + result.stderr.decode("utf-8", "replace").strip())
@@ -161,7 +173,7 @@ class Database:
         client = find_binary(CLIENT_NAMES, self.settings.basedir)
         opener = gzip.open if source.endswith(".gz") else open
         extra = [database] if database else []
-        process = subprocess.Popen(self._client_args(client) + ["--protocol=socket"] + extra, stdin=subprocess.PIPE,
+        process = subprocess.Popen(self._client_args(client) + extra, stdin=subprocess.PIPE,
                                    stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         with opener(source, "rb") as src:
             try:
@@ -169,7 +181,10 @@ class Database:
                     process.stdin.write(chunk)
             except BrokenPipeError:
                 pass
-        process.stdin.close()
+        try:
+            process.stdin.close()
+        except BrokenPipeError:	# the client ended early; its error message follows
+            pass
         error = process.stderr.read().decode("utf-8", "replace").strip()
         if process.wait() != 0:
             raise DatabaseError(f"the import of {source} failed: " + error)
@@ -179,7 +194,7 @@ class Database:
         column names. The SQL travels through the client's stdin only."""
         client = find_binary(CLIENT_NAMES, self.settings.basedir)
         extra = [database] if database else []
-        result = subprocess.run(self._client_args(client) + ["--protocol=socket", "-N", "-B"] + extra, input=statements,
+        result = subprocess.run(self._client_args(client) + ["-N", "-B"] + extra, input=statements,
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         if result.returncode != 0:
             raise DatabaseError("the statements failed: " + result.stderr.decode("utf-8", "replace").strip())
@@ -187,7 +202,17 @@ class Database:
 
     def shell(self):
         client = find_binary(CLIENT_NAMES, self.settings.basedir)
-        return subprocess.call(self._client_args(client) + ["--protocol=socket"])
+        return subprocess.call(self._client_args(client))
+
+
+def root_password_sql(password):
+    """root on localhost and, where the clients come over TCP (Windows), on 127.0.0.1 too, all with one password."""
+    lines = [f"ALTER USER 'root'@'localhost' IDENTIFIED BY '{password}';"]
+    for host in osdeps.extra_root_hosts():
+        lines += [f"CREATE USER IF NOT EXISTS 'root'@'{host}' IDENTIFIED BY '{password}';",
+                  f"ALTER USER 'root'@'{host}' IDENTIFIED BY '{password}';",
+                  f"GRANT ALL PRIVILEGES ON *.* TO 'root'@'{host}' WITH GRANT OPTION;"]
+    return "\n".join(lines + ["FLUSH PRIVILEGES;"]) + "\n"
 
 
 DATABASE_NAME = re.compile(r"^[A-Za-z0-9_]{1,64}$")

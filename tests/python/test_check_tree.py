@@ -32,6 +32,13 @@ class CheckTreeTest(unittest.TestCase):
         self.assertTrue(self.tree({"include/SpeedTreeRT.h": "x"}))
         self.assertTrue(self.tree({"lib/granny2.dll": b"x"}))
         self.assertTrue(self.tree({"d3dx9math.h": "x"}))
+        self.assertTrue(self.tree({"include/d3dx9.h": "// SPDX-License-Identifier: MIT\n"}))
+
+    def test_own_replacement_header(self):
+        own = "client-native/wincompat/include/d3dx9.h"
+        self.assertEqual(self.tree({own: "// SPDX-License-Identifier: MIT\n"}), [])
+        notice = "// SPDX-License-Identifier: MIT\n// Copyright (c) " + "Microsoft Corporation.  All rights reserved.\n"
+        self.assertTrue(self.tree({own: notice}))
 
     def test_sdk_notice(self):
         self.assertTrue(self.tree({"a.h": "// SPDX-License-Identifier: MIT\n// (c) " + "RAD Game" + " Tools\n"}))

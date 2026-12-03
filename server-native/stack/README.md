@@ -2,11 +2,12 @@
 # stackctl
 
 Runs a game server stack as plain processes of one user: a private MariaDB and the services listed in `stack.toml`
-(see `stack.example.toml`). Python 3.11 or newer, standard library only; macOS and Linux (Windows follows).
+(see `stack.example.toml`). Python 3.11 or newer, standard library only; macOS, Linux and Windows.
 
     stackctl -c stack.toml start [service...]     # the database first, then the services after what they need
     stackctl -c stack.toml stop [service...]      # in the reverse order; SIGKILL after stop_timeout
     stackctl -c stack.toml status                 # exit code 3 when something is stopped
+    stackctl -c stack.toml status --json          # the same as one JSON object (used by apps/macos)
     stackctl -c stack.toml logs game1 -n 100 -f
     stackctl -c stack.toml db init|dump|shell|status
     stackctl -c stack.toml db sql [-d NAME] < statements.sql      # rows on stdout, tab separated
@@ -15,7 +16,14 @@ Runs a game server stack as plain processes of one user: a private MariaDB and t
 Each service runs under its own runner, which keeps the log (rotated at `logs.max_mb`, `logs.keep` files), applies the
 restart policy (`never`, `on-failure`, `always`) and ends the command on request. State, logs and the database are in
 the instance folder (`stack.dir`). `m2native_stack/procs.py` is the only place that knows about signals and
-process groups, so another operating system needs one more backend class and nothing else.
+process groups, `m2native_stack/osdeps.py` the only one that knows the other differences (program names, how the
+clients reach the database, its first start).
+
+**Windows.** There are no signals for other processes. A service is asked to end through its named event
+`Local\m2mp-stop-<process id>` (the game cores and the runners wait on it), else through Ctrl+Break (MariaDB); the
+runner keeps the command and all it starts in a job object, so killing the runner ends them all. Take MariaDB from its
+ZIP archive and point `database.basedir` at the unpacked folder; the clients reach it over TCP on 127.0.0.1 and the
+stack's port, since there is no socket. The secrets file relies on the access list of the user's folder.
 
 ## Your own source
 

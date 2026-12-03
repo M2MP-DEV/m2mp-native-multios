@@ -17,13 +17,15 @@ import sys
 SDK_NAMES = re.compile(r"^(granny[0-9.]*\.(h|lib|dll|so|dylib|a)|rrcore[0-9.]*\.h|speedtreert[0-9._-]*\.(h|lib|dll|so|dylib|a)|"
                        r"mss[0-9]*\.h|mss32\.(lib|dll)|bink[^/]*\.(h|lib|dll)|d3dx[^/]*|d3d8[^/]*|d3drm[^/]*|d3d\.h|"
                        r"d3dtypes\.h|d3dcaps\.h|dxfile\.h|dxtrans\.h|amstream\.h|qedit\.h|dxerr[^/]*)$", re.I)
+# own replacement headers that carry an SDK file name; their content is checked like any other file
+OWN_SDK_NAMES = {"client-native/wincompat/include/d3dx9.h"}
 # notice lines of the closed SDKs, split so that this file does not match itself
 SDK_TEXT = re.compile("|".join(["RAD Game" + " Tools", "Interactive Data" + " Visualization", "PROPRIETARY" + " INFORMATION",
                                 r"Copyright \(c\) Microsoft" + r" Corporation\.\s+All rights reserved"]).encode(), re.I)
 BINARY = {".eix", ".epk", ".gr2", ".dds", ".tga", ".wav", ".mp3", ".ogg", ".bin", ".pak", ".msm", ".msa", ".mdatr", ".bmp",
           ".psd", ".dll", ".exe", ".so", ".dylib", ".a", ".lib", ".obj", ".o", ".zip", ".7z", ".gz", ".xz", ".tar"}
 IMAGES = {".png", ".jpg", ".jpeg", ".gif"}
-SOURCE = {".c", ".cc", ".cpp", ".h", ".hpp", ".inl", ".py", ".sh", ".cmake", ".hlsl", ".hlsli"}
+SOURCE = {".applescript", ".c", ".cc", ".cpp", ".h", ".hpp", ".inl", ".py", ".sh", ".cmake", ".hlsl", ".hlsli"}
 SKIP_DIRS = {".git", "build", "__pycache__"}
 
 
@@ -42,7 +44,7 @@ def check(root):
             suffix = os.path.splitext(name)[1].lower()
             with open(path, "rb") as f:
                 raw = f.read()
-            if SDK_NAMES.match(name) or SDK_TEXT.search(raw):
+            if (SDK_NAMES.match(name) and rel not in OWN_SDK_NAMES) or SDK_TEXT.search(raw):
                 findings.append("%s: file or notice of a proprietary SDK" % rel)
                 continue
             if suffix in BINARY or (suffix in IMAGES and not rel.startswith("docs/")):

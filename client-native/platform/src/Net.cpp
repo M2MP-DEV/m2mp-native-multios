@@ -2,6 +2,8 @@
 // Platform::Net (see Net.h): Winsock and BSD backends.
 #include "../include/Net.h"
 
+#include <cstring>
+
 #if defined(_WIN32)
 #include <winsock2.h>
 #else
@@ -18,6 +20,40 @@ namespace Platform
 {
 	namespace Net
 	{
+		int Ipv4Address(const char* dotted, unsigned short port, void* out, int outSize)
+		{
+			if (!dotted || !out || outSize < static_cast<int>(sizeof(sockaddr_in)))
+				return 0;
+			unsigned char ip[4];
+			const char* p = dotted;
+			for (int i = 0; i < 4; ++i)
+			{
+				if (*p < '0' || *p > '9')
+					return 0;
+				unsigned value = 0;
+				for (int digits = 0; *p >= '0' && *p <= '9'; ++p)
+				{
+					value = value * 10 + static_cast<unsigned>(*p - '0');
+					if (++digits > 3 || value > 255)
+						return 0;
+				}
+				ip[i] = static_cast<unsigned char>(value);
+				if (i < 3 && *p++ != '.')
+					return 0;
+			}
+			if (*p)
+				return 0;
+			// sin_port and sin_addr are in network byte order: the bytes as written
+			const unsigned char portBytes[2] = { static_cast<unsigned char>(port >> 8), static_cast<unsigned char>(port & 0xff) };
+			sockaddr_in addr;
+			std::memset(&addr, 0, sizeof(addr));
+			addr.sin_family = AF_INET;
+			std::memcpy(&addr.sin_port, portBytes, sizeof(portBytes));
+			std::memcpy(&addr.sin_addr, ip, sizeof(ip));
+			std::memcpy(out, &addr, sizeof(addr));
+			return static_cast<int>(sizeof(addr));
+		}
+
 #if defined(_WIN32)
 		bool Startup()
 		{

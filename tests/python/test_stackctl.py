@@ -2,6 +2,7 @@
 """Tests of stackctl: the stack file, the log rotation, services started and stopped as real processes, and
 (where a MariaDB is installed) the private database."""
 import gzip
+import json
 import os
 import stat
 import subprocess
@@ -20,6 +21,7 @@ from m2native_stack import config as cfg  # noqa: E402
 from m2native_stack.database import DatabaseError, find_binary, INSTALL_NAMES, SERVER_NAMES  # noqa: E402
 from m2native_stack.templates import TemplateError, render_service  # noqa: E402
 from m2native_stack.logs import RotatingLog, tail  # noqa: E402
+from m2native_stack import procs  # noqa: E402
 
 
 def write_stack(directory, body):
@@ -95,10 +97,13 @@ class LogTests(unittest.TestCase):
 SERVICE = textwrap.dedent("""
     import signal, sys, time
     mode = sys.argv[1]
-    if mode == "stubborn":
-        signal.signal(signal.SIGTERM, signal.SIG_IGN)
-    elif mode == "polite":
-        signal.signal(signal.SIGTERM, lambda *a: (print("bye", flush=True), sys.exit(0)))
+    # Windows has no SIGTERM for another process: there the runner sends Ctrl+Break (SIGBREAK)
+    asks = [signal.SIGTERM] + ([signal.SIGBREAK] if hasattr(signal, "SIGBREAK") else [])
+    for ask in asks:
+        if mode == "stubborn":
+            signal.signal(ask, signal.SIG_IGN)
+        elif mode == "polite":
+            signal.signal(ask, lambda *a: (print("bye", flush=True), sys.exit(0)))
     print("hello from", mode, flush=True)
     if mode == "crash":
         sys.exit(3)
@@ -145,9 +150,28 @@ class ProcessTests(unittest.TestCase):
         stackctl(self.config, "stop", "polite", "later")
         time.sleep(0.2)
         log = stackctl(self.config, "logs", "polite").stdout
+        # the request reached the service (SIGTERM, on Windows Ctrl+Break through the runner's hidden console):
+        # it said goodbye and ended by itself, nothing was killed
         self.assertIn("bye", log)
         self.assertIn("ended with code 0", log)
+        self.assertNotIn("killing it", log)
         self.assertNotIn("running", stackctl(self.config, "status", check=False).stdout)
+
+    def test_status_as_json(self):
+        stackctl(self.config, "start", "polite")
+        result = stackctl(self.config, "status", "--json", check=False)
+        self.assertEqual(result.returncode, 3)	# the same status as the table: not everything runs
+        doc = json.loads(result.stdout)
+        self.assertEqual(doc["stack"], "t")
+        self.assertEqual(doc["config"], os.path.abspath(self.config))
+        services = {s["name"]: s for s in doc["services"]}
+        self.assertEqual(sorted(services), ["crash", "later", "polite", "stubborn"])
+        self.assertEqual(services["polite"]["state"], "running")
+        self.assertGreater(services["polite"]["process"], 0)
+        self.assertEqual((services["later"]["state"], services["later"]["runner"]), ("stopped", 0))
+        time.sleep(0.5)
+        with open(services["polite"]["log"]) as f:
+            self.assertIn("hello from polite", f.read())
 
     def test_start_twice_does_nothing_new(self):
         stackctl(self.config, "start", "polite")
@@ -176,6 +200,128 @@ class ProcessTests(unittest.TestCase):
         result = stackctl(self.config, "start", "nothing", check=False)
         self.assertEqual(result.returncode, 1)
         self.assertIn("unknown service", result.stderr)
+
+
+class RunnerStartFailureTests(unittest.TestCase):
+    """A command that cannot be started (no such program; on Windows no job object) ends the runner with a log line."""
+
+    class Backend:
+        def on_stop_request(self, handler):
+            pass
+
+        def start_child(self, argv, env, cwd):
+            raise OSError("no job object for x (error 5)")
+
+    def test_the_runner_reports_and_ends(self):
+        from m2native_stack import runner
+        folder = tempfile.mkdtemp()
+        log, pid = os.path.join(folder, "x.log"), os.path.join(folder, "x.pid")
+        code = runner.run(self.Backend(), "x", ["x"], None, {}, log, pid, "always", 1, 1, 5)
+        self.assertEqual(code, 127)
+        with open(log) as f:
+            self.assertIn("x could not be started: no job object", f.read())
+        self.assertFalse(os.path.exists(pid))
+
+
+class WindowsJobTests(unittest.TestCase):
+    """WindowsBackend.start_child without a job object: the child is ended and the start fails (checked everywhere
+    with a stand-in for the kernel calls; the CI job stack-windows runs the real ones)."""
+
+    class Api:
+        def __init__(self):
+            self.terminated = []
+
+        def job_for(self, popen):
+            return None
+
+        def terminate_process(self, pid):
+            self.terminated.append(pid)
+
+        def last_error(self):
+            return 5
+
+    class Popen:
+        pid = 4321
+        stdout = None
+
+        def __init__(self, *args, **kwargs):
+            self.waited = False
+
+        def wait(self):
+            self.waited = True
+
+    def test_no_job_means_no_service(self):
+        from unittest import mock
+        backend = procs.WindowsBackend.__new__(procs.WindowsBackend)
+        backend.api = self.Api()
+        with mock.patch.object(procs.subprocess, "Popen", self.Popen):
+            with self.assertRaises(OSError) as raised:
+                backend.start_child(["mariadbd"], {}, None)
+        self.assertIn("no job object for mariadbd", str(raised.exception))
+        self.assertEqual(backend.api.terminated, [4321])
+
+
+class PlatformTests(unittest.TestCase):
+    """The Windows branches of the platform layer, checked on every system (the processes themselves only on Windows)."""
+
+    def setUp(self):
+        from m2native_stack import osdeps
+        self.osdeps = osdeps
+        self.saved = osdeps.WINDOWS
+
+    def tearDown(self):
+        self.osdeps.WINDOWS = self.saved
+
+    def test_windows_reaches_the_database_over_tcp(self):
+        self.osdeps.WINDOWS = True
+        args, lines = self.osdeps.connection("\\".join(["C:", "s", "run", "mariadb.sock"]), 13306)
+        self.assertEqual(args, ["--protocol=tcp", "--host=127.0.0.1", "--port=13306"])
+        self.assertIn("port=13306", lines)
+        self.assertEqual(self.osdeps.program_names(("mariadbd", "mysqld")), ("mariadbd.exe", "mysqld.exe"))
+        self.assertEqual(self.osdeps.config_path("\\".join(["C:", "s", "db", "data"])), "C:/s/db/data")
+        command = self.osdeps.install_command("mariadb-install-db.exe", "my.cnf", "C:/m", "C:/s/db/data", 13306)
+        self.assertNotIn("--defaults-file=my.cnf", command)
+        self.assertIn("--datadir=C:/s/db/data", command)
+
+    def test_posix_keeps_the_socket(self):
+        self.osdeps.WINDOWS = False
+        args, lines = self.osdeps.connection("/s/run/mariadb.sock", 13306)
+        self.assertEqual(args, ["--protocol=socket", "--socket=/s/run/mariadb.sock"])
+        self.assertEqual(lines, ["socket=/s/run/mariadb.sock"])
+        self.assertEqual(self.osdeps.program_names(("mariadbd",)), ("mariadbd",))
+        self.assertIn("--skip-test-db", self.osdeps.install_command("i", "c", "b", "d", 1))
+
+    def test_windows_gives_root_on_127_0_0_1_the_same_password(self):
+        from m2native_stack.database import root_password_sql
+        self.osdeps.WINDOWS = True
+        sql = root_password_sql("pw")
+        self.assertIn("ALTER USER 'root'@'localhost' IDENTIFIED BY 'pw';", sql)
+        self.assertIn("CREATE USER IF NOT EXISTS 'root'@'127.0.0.1' IDENTIFIED BY 'pw';", sql)
+        self.assertIn("GRANT ALL PRIVILEGES ON *.* TO 'root'@'127.0.0.1' WITH GRANT OPTION;", sql)
+        self.osdeps.WINDOWS = False
+        self.assertNotIn("127.0.0.1", root_password_sql("pw"))
+
+    def test_the_database_is_not_started_as_root_without_an_account(self):
+        from m2native_stack import database
+        saved = self.osdeps.running_as_root
+        try:
+            self.osdeps.running_as_root = lambda: True
+            with self.assertRaises(DatabaseError) as raised:
+                database.check_server_user(["innodb_buffer_pool_size=512M"])
+            self.assertIn("normal user", str(raised.exception))
+            database.check_server_user(["user=mysql"])
+            self.osdeps.running_as_root = lambda: False
+            database.check_server_user([])
+        finally:
+            self.osdeps.running_as_root = saved
+        self.osdeps.WINDOWS = True
+        self.assertFalse(self.osdeps.running_as_root())
+
+    def test_the_backend_fits_the_system(self):
+        from m2native_stack import procs
+        expected = procs.WindowsBackend if sys.platform == "win32" else procs.PosixBackend
+        self.assertIsInstance(procs.default_backend(), expected)
+        self.assertEqual(procs.STOP_EVENT.format(42), "Local\\m2mp-stop-42")	# the name the game cores wait on
 
 
 class TemplateTests(unittest.TestCase):
@@ -313,7 +459,7 @@ class DatabaseImportTests(unittest.TestCase):
         self.assertLess(log.index("SELECT 1;"), log.index("SELECT 2;"))
         self.assertIn("SELECT 3;", log)
         self.assertIn("CREATE DATABASE IF NOT EXISTS `account`", log)
-        self.assertIn("--protocol=socket account", log)
+        self.assertIn("mariadb.sock account", log)	# the connection, then the default database
 
     def test_files_keep_the_given_order_and_need_no_database_name(self):
         first = os.path.join(self.sql, "b.sql")
@@ -366,13 +512,15 @@ def mariadb_available():
 class DatabaseTests(unittest.TestCase):
     def test_private_instance_dump_and_import(self):
         d = tempfile.mkdtemp()
-        config = write_stack(d, """
+        # as root (a container) the account has to be named, see check_server_user
+        account = ', "user=root"' if hasattr(os, "geteuid") and os.geteuid() == 0 else ""
+        config = write_stack(d, f"""
             [stack]
             name = "dbtest"
             [database]
             enabled = true
             port = 23333
-            options = ["innodb_buffer_pool_size=64M", "innodb_log_file_size=16M"]
+            options = ["innodb_buffer_pool_size=64M", "innodb_log_file_size=16M"{account}]
         """)
         try:
             started = stackctl(config, "start")

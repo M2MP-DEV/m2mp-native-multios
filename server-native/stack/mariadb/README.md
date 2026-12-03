@@ -15,6 +15,10 @@ The server, the client and the install script are looked for in `[database] base
 `$M2NATIVE_MARIADB_BASEDIR`, then `PATH` (names `mariadbd`/`mysqld`, `mariadb-install-db`/`mysql_install_db`,
 `mariadb`/`mysql`, `mariadb-dump`/`mysqldump`).
 
+MariaDB does not start as root. Run `stackctl` as a normal user; where that is not possible (a container),
+name the account in `[database] options`, for example `options = ["user=mysql"]`. Without it `stackctl` stops
+before the start with that message.
+
     stackctl db init            # data folder and password (the first `start` does this too)
     stackctl db dump all.sql.gz
     stackctl db import all.sql.gz

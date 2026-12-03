@@ -26,9 +26,9 @@ API itself and does not call them.
 from the table entry with that id and returns `nullptr` for an unknown id; `DestroyGameCursor` frees it. The ids are the
 application's own numbers (its resource ids); the layer does not interpret them.
 
-In this project `UserInterface/PlatformAssetsPosix.cpp` makes both calls from `M2MP_RegisterPlatformAssets()`, which
-`WinMain` calls right after the crash-log install. The icon and cursor arrays are generated at build time
-(`tools/build/extract_icon_png.py`, `tools/build/embed_cursors.py`) and compiled into the client, not into the layer.
+An integrating client makes both calls once at start, for example from `WinMain` right after the crash-log install. The
+icon and cursor arrays belong to the client: generate them at build time from its own resources and compile them into
+the client, not into the layer.
 
 ## Application identity and hooks
 
@@ -39,8 +39,8 @@ knows nothing else about the application.
 
 `Platform::InstallCrashHandler(version)` (Linux, macOS) installs the signal handler that appends a stack to `crashlog.txt`.
 
-In this project `Platform/PrefixMigration.cpp` registers the folder name `m2mp` and its one-time migration through
-`SetAppIdentity`; it and `m2mp_platform_ext.h` stay in the client, outside the layer.
+An integrating client registers its folder name and any one-time migration of an older folder through `SetAppIdentity`;
+that code stays in the client, outside the layer.
 
 ## Not in the layer
 

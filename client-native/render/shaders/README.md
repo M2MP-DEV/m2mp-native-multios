@@ -17,6 +17,14 @@ from `<working directory>/shaders`.
 A format whose compiler is missing is skipped with a message. glslang and SPIRV-Cross are build tools only; nothing of
 them is linked into the client.
 
+## Origin
+
+Both files were written for this project (first version 2026-11-10) from the documented behaviour of the Direct3D 9
+fixed-function pipeline, the transform, lighting, texture stage, fog and alpha test rules listed below. They contain
+no code taken from a DirectX SDK sample. A comparison with the public fixed-function emulation sample
+`FixedFuncEMU.fx` (github.com/walbourn/directx-sdk-samples, MIT) with comments removed finds no shared lines longer
+than a constant initialiser and no match in `ff_common.hlsli`.
+
 ## Coverage of the Direct3D 9 fixed function
 
 | Feature | State | How |

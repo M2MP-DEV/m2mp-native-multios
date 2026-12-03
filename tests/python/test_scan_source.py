@@ -92,5 +92,71 @@ class ScanSourceTest(unittest.TestCase):
         self.assertEqual(scan_source.main([os.path.join(root, "missing")]), 2)
 
 
+
+class KnownPlacesTest(unittest.TestCase):
+    def run_main(self, args):
+        import contextlib
+        import io
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = scan_source.main(args)
+        return rc, out.getvalue()
+
+    def test_known_list_hides_known_and_reports_new(self):
+        root = make_tree({"net.cpp": "void A()\n{\n  Sleep(1);\n}\n", "dx.cpp": "#include <d3d9.h>\n"})
+        known = os.path.join(root, "known.tsv")
+        rc, _ = self.run_main([root, "--write-known", known])
+        self.assertEqual(rc, 0)
+        with open(known, encoding="utf-8") as f:
+            rows = f.read().splitlines()
+        self.assertEqual(rows[0], scan_source.KNOWN_HEADER)
+        self.assertIn("windows\tnet.cpp\tSleep(\t1", rows)
+        # unchanged tree: nothing new, also after the lines moved
+        with open(os.path.join(root, "net.cpp"), "w") as f:
+            f.write("// moved\n\nvoid A()\n{\n  Sleep(1);\n}\n")
+        rc, out = self.run_main([root, "--known", known])
+        self.assertEqual(rc, 0, out)
+        self.assertIn("new places: none", out)
+        # a second hit of the same call and a new file are new
+        with open(os.path.join(root, "net.cpp"), "a") as f:
+            f.write("void B()\n{\n  Sleep(2);\n}\n")
+        with open(os.path.join(root, "bsd.c"), "w") as f:
+            f.write("int k(void) { return kqueue(); }\n")
+        rc, out = self.run_main([root, "--known", known])
+        self.assertEqual(rc, 1)
+        self.assertIn("net.cpp:9: [windows] Sleep(  in B", out)
+        self.assertIn("bsd.c:1: [bsd] kqueue", out)
+        self.assertNotIn("net.cpp:5:", out)
+
+    def test_known_places_no_longer_found_are_counted(self):
+        root = make_tree({"a.cpp": "void A()\n{\n  Sleep(1);\n}\n"})
+        known = os.path.join(root, "known.tsv")
+        self.run_main([root, "--write-known", known])
+        os.remove(os.path.join(root, "a.cpp"))
+        rc, out = self.run_main([root, "--known", known])
+        self.assertEqual(rc, 0)
+        self.assertIn("1 known no longer found", out)
+
+    def test_known_list_holds_no_source_text(self):
+        root = make_tree({"p.h": "#pragma pack(push, 1)\nstruct P {\n  char* name;\n  long size;\n};\n#pragma pack(pop)\n"})
+        known = os.path.join(root, "known.tsv")
+        self.run_main([root, "--write-known", known])
+        with open(known, encoding="utf-8") as f:
+            text = f.read()
+        self.assertIn("packed\tp.h\tpointer\t1", text)
+        self.assertIn("packed\tp.h\tlong\t1", text)
+        self.assertNotIn("name", text)
+
+    def test_broken_known_list_stops(self):
+        root = make_tree({"a.cpp": "int a;\n"})
+        known = os.path.join(root, "known.tsv")
+        with open(known, "w") as f:
+            f.write("windows\ta.cpp\tSleep(\n")
+        import contextlib
+        import io
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(scan_source.main([root, "--known", known]), 2)
+
+
 if __name__ == "__main__":
     unittest.main()

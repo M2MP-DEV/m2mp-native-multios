@@ -11,7 +11,8 @@
 #   M2N_STB_INCLUDE_DIR     folder with stb_image.h (SDL3 backend: window icon and cursors)
 #   M2N_SODIUM_TARGET       CMake target of libsodium (protected secrets, outside Windows); empty: pkg-config
 #                           "libsodium"; if neither is found, SecretStore.cpp is left out
-#   M2N_WINCOMPAT_D3DX      ON: also build the three D3DX helpers (WinCompatD3DX.cpp, needs <d3dx9.h>), default OFF
+#   M2N_WINCOMPAT_D3DX      ON: also build the two D3DX helpers (WinCompatD3DX.cpp, declared in wincompat/include/d3dx9.h),
+#                           default ON
 #   M2N_RENDER              ON: build the render layer (render/), default OFF
 #   M2N_AUDIO               ON: build the sound engine (audio/, target m2native::audio), default OFF
 #   M2N_TREES               ON: build SpeedTreeRT Lite (trees/, target m2native::speedtree_lite), default OFF;
@@ -42,7 +43,7 @@ option(M2N_PLATFORM_SDL3 "Platform layer on SDL3 instead of Win32" ${_m2n_sdl3_d
 set(M2N_SDL3_TARGET "" CACHE STRING "CMake target of SDL3 (empty: find_package(SDL3))")
 set(M2N_STB_INCLUDE_DIR "" CACHE PATH "Folder with stb_image.h (SDL3 backend)")
 set(M2N_SODIUM_TARGET "" CACHE STRING "CMake target of libsodium (empty: pkg-config libsodium)")
-option(M2N_WINCOMPAT_D3DX "Build WinCompatD3DX.cpp (needs <d3dx9.h>)" OFF)
+option(M2N_WINCOMPAT_D3DX "Build WinCompatD3DX.cpp (D3DXGetFVFVertexSize, D3DXLoadSurfaceFromSurface)" ON)
 option(M2N_RENDER "Build the render layer (RHI, Direct3D 9 bridge)" OFF)
 option(M2N_AUDIO "Build the sound engine" OFF)
 option(M2N_TREES "Build SpeedTreeRT Lite (needs your own SpeedTreeRT.h)" OFF)
@@ -86,6 +87,7 @@ add_library(m2native_platform STATIC ${_m2n_platform_src})
 add_library(m2native::platform ALIAS m2native_platform)
 target_include_directories(m2native_platform PUBLIC ${_m2n_dir}/platform/include)
 target_link_libraries(m2native_platform PUBLIC Threads::Threads)
+target_compile_features(m2native_platform PUBLIC cxx_std_17)
 set_target_properties(m2native_platform PROPERTIES POSITION_INDEPENDENT_CODE ON)
 if(_m2n_sodium)
   target_link_libraries(m2native_platform PUBLIC ${_m2n_sodium})
@@ -144,8 +146,16 @@ if(M2N_RENDER)
     target_link_libraries(m2native_rhi PUBLIC ${_m2n_sdl3})
     target_compile_definitions(m2native_rhi PUBLIC M2_RHI_SDL3GPU)
     # Direct3D 9 calls of an existing client, translated onto the RHI (Windows: real d3d9.h, elsewhere wincompat)
-    add_library(m2native_d3d9bridge STATIC render/D3D9Bridge/D3D9Bridge.cpp)
+    # D3D9Stubs.h is written at build time from the own wincompat/include/d3d9.h (tools/gen_d3d9_stubs.py)
+    find_package(Python3 3.12 COMPONENTS Interpreter REQUIRED)
+    set(_m2n_stubs ${CMAKE_CURRENT_BINARY_DIR}/m2native_generated/D3D9Stubs.h)
+    add_custom_command(OUTPUT ${_m2n_stubs}
+      COMMAND Python3::Interpreter ${_m2n_dir}/../tools/gen_d3d9_stubs.py ${_m2n_dir}/wincompat/include/d3d9.h ${_m2n_stubs}
+      DEPENDS ${_m2n_dir}/../tools/gen_d3d9_stubs.py ${_m2n_dir}/wincompat/include/d3d9.h
+      COMMENT "Writing D3D9Stubs.h" VERBATIM)
+    add_library(m2native_d3d9bridge STATIC render/D3D9Bridge/D3D9Bridge.cpp ${_m2n_stubs})
     add_library(m2native::d3d9bridge ALIAS m2native_d3d9bridge)
+    target_include_directories(m2native_d3d9bridge PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/m2native_generated)
     target_link_libraries(m2native_d3d9bridge PUBLIC m2native_rhi PRIVATE m2native_platform)
     if(NOT WIN32)
       target_link_libraries(m2native_d3d9bridge PRIVATE m2native_wincompat)
@@ -216,6 +226,11 @@ if(M2N_CLIENT_BUILD_TESTS AND NOT WIN32)
   endif()
   add_test(NAME wincompat COMMAND m2native_wincompat_test)
   set_tests_properties(wincompat PROPERTIES PASS_REGULAR_EXPRESSION "wincompat ok")
+
+  add_executable(m2native_wincompat_d3dx_test wincompat/src/WinCompatD3DX.cpp tests/WinCompatD3DXTest.cpp)
+  target_include_directories(m2native_wincompat_d3dx_test PRIVATE ${_m2n_dir}/wincompat/include)
+  add_test(NAME wincompat_d3dx COMMAND m2native_wincompat_d3dx_test)
+  set_tests_properties(wincompat_d3dx PROPERTIES PASS_REGULAR_EXPRESSION "d3dx ok")
 endif()
 if(M2N_CLIENT_BUILD_TESTS AND M2N_RENDER)
   enable_testing()

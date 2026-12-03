@@ -12,7 +12,7 @@ Options: `M2NATIVE_ENGINE_ALIASES` (default OFF) also builds `alias_fdwatch.c` a
 function names of an `fdwatch`-style event loop and libmd-style MD5 so the engine's own files can leave the build.
 `M2NATIVE_BUILD_TESTS` (default ON when the core is the top-level project) builds `m2native_selftest`.
 
-Integration points (see the plan for the full list): ES1 is the source file list of the server build, ES2 the platform
+Integration points (`docs/integrate-server.md` has the full list): ES1 is the source file list of the server build, ES2 the platform
 switches and database header, ES3 calls to semaphore, signal, MD5 and helper functions.
 
 ## platform_switch.h (ES2)
@@ -24,8 +24,8 @@ wrap declarations for C++. Replaces per-file switches such as `__FreeBSD__` or a
 ## poll.h (ES1)
 
 Readiness polling with the semantics of `fdwatch`: level triggered, one event per descriptor and direction, client
-data per descriptor. Backends: kqueue (macOS, BSD) and epoll (Linux). WSAPoll (Windows) is declared by
-`M2_POLL_WSAPOLL`; no backend is built there yet and `m2_poll_new` returns NULL.
+data per descriptor. Backends: kqueue (macOS, BSD), epoll (Linux) and WSAPoll (Windows, `M2_POLL_WSAPOLL`; descriptors
+are socket handles, so `nfiles` must be larger than the highest socket handle in use).
 
 | Function | Meaning |
 |---|---|
@@ -66,8 +66,8 @@ handle on Windows. `m2_sem_init(s, initial)`, `m2_sem_post(s, n)`, `m2_sem_wait(
 - SIGUSR1 calls `on_user1`; SIGCHLD reaps children; SIGPIPE and SIGALRM are ignored.
 
 `m2_signal_timer_enable(seconds)` and `m2_signal_timer_disable()` control the watchdog timer. On Windows install does nothing.
-An engine whose globals differ from the configuration fields wraps the call in a small glue file; M2MP's is
-`server/engine/m2native-glue/signal_glue.c`.
+An engine whose globals differ from the configuration fields wraps the call in a small glue file; an example in this
+repository is `reference/2.2.16/glue/signal_glue.c`.
 
 ## md5.h (ES1 or ES3)
 

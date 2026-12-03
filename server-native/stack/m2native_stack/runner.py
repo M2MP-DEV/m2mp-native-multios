@@ -17,14 +17,20 @@ def _write_atomic(path, text):
     tmp = path + ".tmp"
     with open(tmp, "w") as f:
         f.write(text)
-    os.replace(tmp, path)
+    for attempt in range(20):
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError:	# Windows: stackctl has the file open for a moment
+            if attempt == 19:
+                raise
+            time.sleep(0.05)
 
 
 def run(backend, name, command, cwd, env, log_path, pid_path, restart, log_max_mb, log_keep, stop_timeout):
     """Runs until asked to end, or until the command ends and the policy says not to start it again.
     Returns the exit code of the last run."""
     log = RotatingLog(log_path, log_max_mb * 1024 * 1024, log_keep)
-    _write_atomic(pid_path, f"{os.getpid()}\n")
     child_path = os.path.splitext(pid_path)[0] + ".child"
     state = {"stop": False, "child": None}
 
@@ -34,12 +40,19 @@ def run(backend, name, command, cwd, env, log_path, pid_path, restart, log_max_m
         if child is not None and child.poll() is None:
             child.terminate()
 
+    # listening first: once the pid file names this runner, a stop request must reach it
     backend.on_stop_request(stop)
+    _write_atomic(pid_path, f"{os.getpid()}\n")
     code = 0
     try:
         while True:
             log.say(f"starting {name}")
-            child = backend.start_child(command, env, cwd)
+            try:
+                child = backend.start_child(command, env, cwd)
+            except OSError as e:	# no such program, or (Windows) no job object for it
+                log.say(f"{name} could not be started: {e}")
+                code = 127
+                break
             state["child"] = child
             _write_atomic(child_path, f"{child.pid}\n")
             if state["stop"]:

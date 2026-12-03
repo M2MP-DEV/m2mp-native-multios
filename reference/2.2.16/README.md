@@ -28,6 +28,7 @@ adaptations for them are welcome as contributions and are not maintained here.
 | `cmake/server-files.cmake` | ES1, the file list: libthecore without `fdwatch.c` and `xmd5.c` (the core exports their function names), the signal glue, the core and `M2NATIVE_CORE` |
 | `glue/signal_glue.c` | maps `signal_setup` of libthecore onto `m2_signal_install` |
 | `glue/libsql/Semaphore.{h,cpp}`, `replace.tsv` | ES3 semaphore: `CSemaphore` on `m2_sem`; `prepare_source.py` copies these over the engine's two files (unnamed POSIX semaphores do not exist on macOS) |
+| `scan-known.tsv` | the places `tools/scan_source.py` reports in the prepared server folder (file, category, match and number of hits; names and paths only, no source text) |
 
 ## Use
 
@@ -48,6 +49,10 @@ guide describes the calls.
   `libthecore/src/signal.c`, `game/src/cmd_general.cpp`. These four and `fdwatch.c` have verified checksums.
 - The semaphore glue builds and passes a thread test against the core.
 - The tools are tested on small synthetic trees (`tests/python/test_reference.py`).
+- The scan of the prepared server folder reports only the places in `scan-known.tsv`:
+  `python3 tools/scan_source.py work/source/server --known reference/2.2.16/scan-known.tsv` (exit status 1 and a list
+  when a place is new). Made with the engine as imported in MT2009 PLUS 2.12.0, so the rows of the two unverified
+  header files may differ for a pristine r41023 package.
 
 ## What is not verified
 
@@ -55,8 +60,9 @@ guide describes the calls.
   They are marked `unverified` in `files.sha256.tsv`; the hunks for the first two were made against the imported
   MT2009 PLUS 2.12.0 text of those files, which may differ from a pristine r41023 package. Add checksums from an
   original r41023 package when one is at hand.
-- A full build and start of the server (engine-only files are missing here): not done. The Windows server is not covered:
-  the core has no WSAPoll backend yet and `signal.c` keeps its Windows stubs.
+- A full build and start of the server (engine-only files are missing here): not done. The Windows server build is not
+  verified: the core's WSAPoll backend passes its self test there, while `signal.c` keeps its Windows stubs and `stackctl`
+  on Windows is not verified yet.
 - Link-time checks of `xmd5.h` against the exported MD5 function names need the full engine.
 
 ## Client

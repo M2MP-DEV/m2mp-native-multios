@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: MIT
-// The few D3DX9 functions the client calls outside the D3D9 bridge (Linux/macOS).
-// d3dx9.lib is a Windows binary; these follow the documented D3DX behaviour.
+// The two D3DX9 functions the client calls outside the D3D9 bridge (Linux/macOS), declared in
+// wincompat/include/d3dx9.h. d3dx9.lib is a Windows binary; these follow the documented D3DX behaviour.
 #if !defined(_WIN32)
+#define M2N_D3DX9_WITHOUT_MATH
 #include <d3dx9.h>
 
-#include <cmath>
 #include <cstring>
 
 extern "C" UINT WINAPI D3DXGetFVFVertexSize(DWORD FVF)
@@ -34,20 +34,6 @@ extern "C" UINT WINAPI D3DXGetFVFVertexSize(DWORD FVF)
 		size += s_floats[(FVF >> (16 + i * 2)) & 3] * sizeof(float);
 	}
 	return size;
-}
-
-extern "C" D3DXPLANE* WINAPI D3DXPlaneNormalize(D3DXPLANE* pOut, CONST D3DXPLANE* pP)
-{
-	const float len = std::sqrt(pP->a * pP->a + pP->b * pP->b + pP->c * pP->c);
-	if (len > 0.0f)
-	{
-		pOut->a = pP->a / len; pOut->b = pP->b / len; pOut->c = pP->c / len; pOut->d = pP->d / len;
-	}
-	else
-	{
-		pOut->a = pOut->b = pOut->c = pOut->d = 0.0f;
-	}
-	return pOut;
 }
 
 namespace

@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: MIT
+# gitleaks (CI job check, tests/ci.sh check): the default rules, and the size constants of libsodium, which the rule
+# for generic keys takes for a key because of their names.
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "libsodium size constants (crypto_..._KEYBYTES), not key material"
+regexes = ['''^crypto_[a-z0-9_]+_KEYBYTES$''']

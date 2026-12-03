@@ -17,6 +17,7 @@ M2N_MINIAUDIO_DIR=<dest>/miniaudio, M2N_XIPH_DIR=<dest>/xiph, M2N_STB_INCLUDE_DI
 import argparse
 import hashlib
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -35,14 +36,27 @@ class DepError(Exception):
 
 
 def read_deps(path=DEPS):
+    """The rows of deps.tsv; a row that could fetch from plain HTTP, skip the check or write outside --dest stops."""
     rows = []
     with open(path, encoding="utf-8") as f:
-        for line in f:
+        for number, line in enumerate(f, 1):
             if not line.strip() or line.startswith("#"):
                 continue
-            name, version, kind, url, sha, licence, dest, used = line.rstrip("\n").split("\t")
+            cells = line.rstrip("\n").split("\t")
+            if len(cells) != 8:
+                raise DepError("%s:%d: %d columns, expected 8" % (path, number, len(cells)))
+            name, version, kind, url, sha, licence, dest, used = cells
             if kind not in ("archive", "file"):
                 raise DepError("%s: unknown kind %s" % (name, kind))
+            if not url.startswith("https://"):
+                raise DepError("%s: the address must use https" % name)
+            if not re.fullmatch(r"[0-9a-f]{64}", sha):
+                raise DepError("%s: SHA-256 must be 64 lower-case hex digits" % name)
+            parts = dest.split("/")
+            if not dest or dest.startswith("/") or "\\" in dest or any(p in ("", ".", "..") for p in parts):
+                raise DepError("%s: destination %r must be a relative path inside --dest" % (name, dest))
+            if any(r["name"] == name for r in rows):
+                raise DepError("%s: listed twice" % name)
             rows.append({"name": name, "version": version, "kind": kind, "url": url, "sha256": sha,
                          "licence": licence, "dest": dest, "used": used})
     return rows
@@ -156,8 +170,16 @@ def main(argv=None):
     if not a.dest and not a.download_only:
         ap.error("--dest is required")
     cache = a.cache or os.path.join(a.dest, "_downloads")
-    deps = read_deps()
+    try:
+        deps = read_deps()
+    except (DepError, ValueError) as e:
+        print("error: %s" % e, file=sys.stderr)
+        return 1
     if a.only:
+        unknown = sorted(set(a.only) - {d["name"] for d in deps})
+        if unknown:
+            print("error: not in deps.tsv: %s" % ", ".join(unknown), file=sys.stderr)
+            return 1
         deps = [d for d in deps if d["name"] in a.only]
     try:
         if a.download_only:

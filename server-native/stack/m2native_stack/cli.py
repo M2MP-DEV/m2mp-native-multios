@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MIT
 """The command line of stackctl."""
 import argparse
+import json
 import os
 import sys
 
@@ -24,7 +25,8 @@ def _parser():
                        ("restart", "stop, then start")):
         p = sub.add_parser(name, help=text)
         p.add_argument("services", nargs="*", help="only these (default: all)")
-    sub.add_parser("status", help="which services run")
+    p = sub.add_parser("status", help="which services run")
+    p.add_argument("--json", action="store_true", help="one JSON object for programs (stack, file, services with log)")
     p = sub.add_parser("logs", help="show the log of a service")
     p.add_argument("service")
     p.add_argument("-n", "--lines", type=int, default=50)
@@ -77,9 +79,14 @@ def main(argv=None, entry_script=None):
             controller.start(args.services)
         elif args.command == "status":
             rows = controller.status()
-            print(f"{'service':<16}{'state':<10}{'runner':>8}{'process':>9}")
-            for name, state, pid, child in rows:
-                print(f"{name:<16}{state:<10}{pid or '-':>8}{child or '-':>9}")
+            if args.json:
+                print(json.dumps({"stack": stack.name, "config": os.path.abspath(args.config), "services": [
+                    {"name": name, "state": state, "runner": pid or 0, "process": child or 0,
+                     "log": controller.log_file(name)} for name, state, pid, child in rows]}))
+            else:
+                print(f"{'service':<16}{'state':<10}{'runner':>8}{'process':>9}")
+                for name, state, pid, child in rows:
+                    print(f"{name:<16}{state:<10}{pid or '-':>8}{child or '-':>9}")
             return 0 if all(state == "running" for _, state, _, _ in rows) else 3
         elif args.command == "logs":
             controller.logs(args.service, args.lines, args.follow)

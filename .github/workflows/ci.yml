@@ -2,28 +2,65 @@ name: ci
 on:
   push:
   pull_request:
+# Linux and macOS run tests/ci.sh <job>: the same commands as a local run (tests/ci.sh all). Windows runs its steps
+# here. Runners are named by version, not "latest", so a new image never changes a run without a commit.
 jobs:
-  # Server side, required. Linux and macOS: tests/run_all.sh (stackctl, reference scripts, tree check, server core
-  # with and without the engine aliases and its self test).
+  # Server side, required: Python tests, server core with and without the engine aliases and its self test, then
+  # examples/stack-demo end to end with the private MariaDB. Linux x64 with gcc and clang, Linux arm64, macOS arm64.
   server:
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        include:
+          - { os: ubuntu-24.04, cc: gcc, cxx: g++ }
+          - { os: ubuntu-24.04, cc: clang, cxx: clang++ }
+          - { os: ubuntu-24.04-arm, cc: clang, cxx: clang++ }
+          - { os: macos-14, cc: clang, cxx: clang++ }
+    env:
+      CC: ${{ matrix.cc }}
+      CXX: ${{ matrix.cxx }}
+      STACK_DEMO_REQUIRE_DB: "1"
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
-      # the private instance test of stackctl needs MariaDB; the Ubuntu image only carries MySQL
+      # the private instance of stackctl needs MariaDB; the Ubuntu image only carries MySQL
       - if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y mariadb-server
-      - run: bash tests/run_all.sh
-  # Windows: the reference scripts and the tree check (stackctl supervises POSIX processes and is not supported
-  # there). patch comes with Git for Windows.
+      - if: runner.os == 'macOS'
+        run: brew install mariadb
+      - run: bash tests/ci.sh server
+      - run: bash tests/ci.sh stack-demo
+  # The Python tests on every supported version (3.12 and later, see README), the tree, the links of the
+  # documentation, Python and shell syntax, and gitleaks over the whole history.
+  check:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.12", "3.13", "3.14"]
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python }}
+      - run: python -m unittest discover -v -s tests/python
+      - name: gitleaks 8.30.1
+        run: |
+          curl -sSfL -o "$RUNNER_TEMP/gitleaks.tar.gz" https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz
+          echo "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  $RUNNER_TEMP/gitleaks.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/gitleaks.tar.gz" -C "$RUNNER_TEMP" gitleaks
+          echo "GITLEAKS=$RUNNER_TEMP/gitleaks" >> "$GITHUB_ENV"
+      - run: bash tests/ci.sh check
+        env:
+          PYTHON: python
+  # Windows: the reference scripts and the tree check. patch comes with Git for Windows.
   server-windows:
-    runs-on: windows-latest
+    runs-on: windows-2022
     steps:
       - run: git config --global core.autocrlf false
       - uses: actions/checkout@v5
@@ -34,32 +71,74 @@ jobs:
       - run: python -m unittest discover -v -s tests/python -p test_reference.py
       - run: python -m unittest discover -v -s tests/python -p test_scan_source.py
       - run: python -m unittest discover -v -s tests/python -p test_check_tree.py
-  # The server core on Windows (WSAPoll, semaphore, signal no-op), required: builds with MSVC and runs the self test.
-  server-core-windows:
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@v5
-      - run: cmake -S server-native/core -B build/core
-      - run: cmake --build build/core --config Release
-      - run: ctest --test-dir build/core -C Release --output-on-failure
-      - run: build/core/Release/m2native_selftest.exe
-  # Client side: render layer and sound engine against the pinned free libraries, offline tests. Required on macOS;
-  # on Linux and Windows shown, not required, while those systems are not verified.
-  client-macos:
-    runs-on: macos-latest
+      - run: python -m unittest discover -v -s tests/python -p test_check_links.py
+  # stackctl on Windows (stop event, Ctrl+Break, job objects, database over TCP) and stack-demo with the private
+  # MariaDB, shown, not required while it is not verified. MariaDB is the official ZIP with the pinned checksum.
+  stack-windows:
+    runs-on: windows-2022
+    continue-on-error: true
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
-      - run: bash tests/build_client.sh
-  client:
+      - name: MariaDB 11.8.10
+        shell: pwsh
+        run: |
+          $v = "11.8.10"
+          $zip = Join-Path $env:RUNNER_TEMP "mariadb.zip"
+          Invoke-WebRequest -Uri "https://archive.mariadb.org/mariadb-$v/winx64-packages/mariadb-$v-winx64.zip" -OutFile $zip
+          $sum = (Get-FileHash -Algorithm SHA256 $zip).Hash.ToLower()
+          if ($sum -ne "05d04b46763ea3dc9111bfc82dc061e0a158c682a73d31ba34b13f2653c88d17") { throw "checksum mismatch: $sum" }
+          Expand-Archive -Path $zip -DestinationPath $env:RUNNER_TEMP
+          Add-Content -Path $env:GITHUB_ENV -Value "M2NATIVE_MARIADB_BASEDIR=$(Join-Path $env:RUNNER_TEMP "mariadb-$v-winx64")"
+      - run: python -m unittest discover -v -s tests/python -p test_stackctl.py
+      - run: python tests/stack_demo.py --require-db
+  # The server core on Windows (WSAPoll, semaphore, signal no-op), required: MSVC x64 and x86, with the self test.
+  server-core-windows:
+    runs-on: windows-2022
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x64, Win32]
+    steps:
+      - uses: actions/checkout@v5
+      - run: cmake -S server-native/core -B build/core -A ${{ matrix.arch }}
+      - run: cmake --build build/core --config Release
+      - run: ctest --test-dir build/core -C Release --output-on-failure
+      - run: build/core/Release/m2native_selftest.exe
+  # Client side: render layer and sound engine against the pinned free libraries, offline tests, platform-demo and
+  # Python 2.7. Required on macOS, together with the Stack Control app; on Linux and Windows shown, not required, while
+  # those systems are not verified.
+  client-macos:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - run: bash tests/ci.sh client app
+  client-linux:
     runs-on: ${{ matrix.os }}
     continue-on-error: true
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      # SDL3 needs the X11 or Wayland and the sound development files on Linux
+      - run: >-
+          sudo apt-get update && sudo apt-get install -y libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev
+          libxss-dev libxfixes-dev libxtst-dev libwayland-dev libxkbcommon-dev libegl-dev libgl-dev libasound2-dev libpulse-dev
+          libdrm-dev libgbm-dev zlib1g-dev
+      - run: bash tests/ci.sh client
+  client-windows:
+    runs-on: windows-2022
+    continue-on-error: true
     env:
       PYTHON: python
     steps:
@@ -67,21 +146,5 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
-      # SDL3 needs the X11 or Wayland and the sound development files on Linux
-      - if: runner.os == 'Linux'
-        run: >-
-          sudo apt-get update && sudo apt-get install -y libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev
-          libxss-dev libxfixes-dev libxtst-dev libwayland-dev libxkbcommon-dev libegl-dev libgl-dev libasound2-dev libpulse-dev
-          libdrm-dev libgbm-dev
       - shell: bash
         run: bash tests/build_client.sh
-  check:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-python@v6
-        with:
-          python-version: "3.12"
-      - run: python -I tools/check_tree.py
-      - run: python -m compileall -q tools server-native/stack/m2native_stack tests/python client-native/render/shaders
-      - run: for f in $(git ls-files '*.sh'); do bash -n "$f" || exit 1; done

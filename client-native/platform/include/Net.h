@@ -25,6 +25,10 @@ namespace Platform
 		bool Startup();
 		void Cleanup();
 
+		// writes the address of a dotted IPv4 text ("127.0.0.1") and a port into out (at least 16 bytes, a sockaddr_in)
+		// for ConnectStart; returns its size, 0 for a text that is not such an address
+		int Ipv4Address(const char* dotted, unsigned short port, void* out, int outSize);
+
 		Socket OpenTcp();	// non-blocking; c_InvalidSocket on failure
 		void Close(Socket s);
 		// true: connected or still connecting (wait for Wait(..., writable))

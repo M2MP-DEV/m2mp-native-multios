@@ -20,7 +20,7 @@ are not maintained here.
 | Tools | CMake 3.20 or later, a C99 and C++17 (or later) compiler, Python 3.11 or later. |
 | Libraries | MariaDB Connector/C (or libmysqlclient), OpenSSL 3, zlib. Whatever else your source links (DevIL, Crypto++, Lua) stays as it is. |
 | MariaDB server | Only to run: `stackctl` starts a private instance from `bin/mariadbd` (`basedir` in `stack.toml` or `$M2NATIVE_MARIADB_BASEDIR`). |
-| Windows | Not covered: the core has no WSAPoll backend yet (`m2_poll_new` returns NULL there). |
+| Windows | The core builds and passes `m2native_selftest` with MSVC (WSAPoll backend); signal install does nothing there. `stackctl` on Windows is implemented but not verified, and a full server build (game, db) is not verified on Windows. |
 
 Line ends: many server trees keep CRLF. Check with `file <path>`; edit with a tool that keeps the existing line ends, or the
 next commit shows the whole file as changed.
@@ -82,7 +82,7 @@ Then, for each of your libraries, one `add_library(... STATIC <files>)` that lin
     cmake -S . -B build && cmake --build build --target m2native_server_core
     nm build/core/libm2native_server_core.a | grep -E ' T _?(fdwatch|MD5Init|m2_poll_new)$'
 
-All three names appear. Run `<m2native>/tests/run_all.sh` once to see the core's own self test pass on your machine.
+All three symbols appear. Run `<m2native>/tests/run_all.sh` once to see the core's own self test pass on your machine.
 
 ## Step ES2: switches and database header
 
@@ -215,7 +215,7 @@ reported too.
     cmake -S . -B build -DOPENSSL_ROOT_DIR=<openssl 3 prefix>
     cmake --build build -j8 -- -k 0
 
-On macOS with Homebrew name the keg-only prefixes (`openssl@3`, `mariadb-connector-c`) in `CMAKE_PREFIX_PATH`; a newer
+On macOS with Homebrew pass the keg-only prefixes (`openssl@3`, `mariadb-connector-c`) in `CMAKE_PREFIX_PATH`; a newer
 OpenSSL than your source was written for may break it, so name the 3.x prefix.
 
 **Check.**
