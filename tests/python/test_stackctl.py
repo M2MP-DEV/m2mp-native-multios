@@ -25,6 +25,8 @@ from m2native_stack import procs  # noqa: E402
 
 
 def write_stack(directory, body):
+    """Writes stack.toml. Paths in the body go through json.dumps: a JSON string is a valid TOML basic string, so
+    Windows backslashes are escaped."""
     path = os.path.join(directory, "stack.toml")
     with open(path, "w") as f:
         f.write(textwrap.dedent(body))
@@ -123,17 +125,17 @@ class ProcessTests(unittest.TestCase):
             [logs]
             max_mb = 1
             [service.polite]
-            command = ["{sys.executable}", "service.py", "polite"]
+            command = [{json.dumps(sys.executable)}, "service.py", "polite"]
             stop_timeout = 5
             [service.later]
-            command = ["{sys.executable}", "service.py", "polite"]
+            command = [{json.dumps(sys.executable)}, "service.py", "polite"]
             depends_on = ["polite"]
             stop_timeout = 5
             [service.stubborn]
-            command = ["{sys.executable}", "service.py", "stubborn"]
+            command = [{json.dumps(sys.executable)}, "service.py", "stubborn"]
             stop_timeout = 1
             [service.crash]
-            command = ["{sys.executable}", "service.py", "crash"]
+            command = [{json.dumps(sys.executable)}, "service.py", "crash"]
             restart = "on-failure"
         """)
 
@@ -365,7 +367,8 @@ class TemplateTests(unittest.TestCase):
         path = render_service(stack, stack.services["a"])[0]
         with open(path) as f:
             self.assertEqual(f.read(), "pw=s3cret\n")
-        self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
+        if os.name != "nt":	# Windows has no POSIX mode bits; the file lies in the user's own folder
+            self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
 
     def test_unknown_placeholder_is_an_error_and_writes_nothing(self):
         stack = self.stack("ok={{port}} bad={{no_such_key}}\n")
@@ -429,7 +432,7 @@ class DatabaseImportTests(unittest.TestCase):
             name = "t"
             [database]
             enabled = true
-            basedir = "{os.path.join(self.dir, 'fake')}"
+            basedir = {json.dumps(os.path.join(self.dir, 'fake'))}
         """)
         self.sql = os.path.join(self.dir, "sql")
         os.makedirs(self.sql)
@@ -526,7 +529,8 @@ class DatabaseTests(unittest.TestCase):
             started = stackctl(config, "start")
             output = started.stdout + started.stderr
             password_file = os.path.join(d, "state", "secrets", "root.cnf")
-            self.assertEqual(stat.S_IMODE(os.stat(password_file).st_mode), 0o600)
+            if os.name != "nt":	# Windows has no POSIX mode bits; the file lies in the user's own folder
+                self.assertEqual(stat.S_IMODE(os.stat(password_file).st_mode), 0o600)
             with open(password_file) as f:
                 password = [l.split("=", 1)[1].strip() for l in f if l.startswith("password=")][0]
             self.assertNotIn(password, output)	# never shown

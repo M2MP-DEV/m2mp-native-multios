@@ -28,10 +28,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/), and the proj
 - `D3D9Stubs.h` of the Direct3D 9 bridge is no longer checked in: the build writes it from the project's own `wincompat/include/d3d9.h` with the new `tools/gen_d3d9_stubs.py` (CMake needs Python 3.12 for the bridge). Tests in `tests/python/test_gen_d3d9_stubs.py`.
 - `tests/build_client.sh` builds SDL3 as a static library and checks that no test program loads SDL3 at run time.
 - `tools/fetch_deps.py` checks every row of `deps.tsv` (eight columns, https address, SHA-256 as 64 lower-case hex digits, destination inside `--dest`, no duplicate names) and stops on an unknown name after `--only`.
-- CI reworked: runners named by version (Ubuntu 24.04 x64 and arm64, macOS 14, Windows 2022); server side with gcc and clang and stack-demo with MariaDB; Python tests on 3.12, 3.13 and 3.14; gitleaks 8.30.1 (pinned checksum) over the whole history; server core on Windows also for x86; client side on Linux also for arm64.
+- CI reworked: runners named by version (Ubuntu 24.04 x64 and arm64, macOS 15, Windows 2022); server side with gcc and clang and stack-demo with MariaDB; Python tests on 3.12, 3.13 and 3.14; gitleaks 8.30.1 (pinned checksum) over the whole history; server core on Windows also for x86; client side on Linux also for arm64.
 - `tools/check_tree.py` also wants the licence line in AppleScript sources.
 
 ### Fixed
+- CI: the macOS jobs run on `macos-15`; GitHub no longer offers `macos-14`, so `server` (macOS) and `client-macos` were cancelled at the start.
+- `tests/python/test_stackctl.py` on Windows: paths go into the test stack files as escaped TOML strings (a backslash in a Windows path was read as an escape), and the check of the file mode 0600 is left out where Windows has no POSIX mode bits. `stackctl` itself only reads stack files, and `tests/stack_demo.py` already writes them escaped.
 - Stack Control reads only the standard output of `stackctl status --json` as JSON (a warning on standard error no longer spoils the status), shows standard error in its messages, survives output that is not UTF-8 and a status without the expected fields, and reports a log that cannot be opened instead of stopping. `stack-control.sh` tries the full paths of Homebrew and python.org first and `/usr/bin/python3` last.
 - `tests/ci.sh check` passes the shell scripts to `bash -n` separated by NUL, so a path with spaces is checked as one file.
 - Documentation: the Windows state of the server core (WSAPoll backend, self test) is described as it is, and no page points to files outside this repository any more; small wording fixes.

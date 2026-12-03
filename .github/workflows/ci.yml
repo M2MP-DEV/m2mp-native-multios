@@ -16,7 +16,7 @@ jobs:
           - { os: ubuntu-24.04, cc: gcc, cxx: g++ }
           - { os: ubuntu-24.04, cc: clang, cxx: clang++ }
           - { os: ubuntu-24.04-arm, cc: clang, cxx: clang++ }
-          - { os: macos-14, cc: clang, cxx: clang++ }
+          - { os: macos-15, cc: clang, cxx: clang++ }
     env:
       CC: ${{ matrix.cc }}
       CXX: ${{ matrix.cxx }}
@@ -111,7 +111,7 @@ jobs:
   # Python 2.7. Required on macOS, together with the Stack Control app; on Linux and Windows shown, not required, while
   # those systems are not verified.
   client-macos:
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v6
