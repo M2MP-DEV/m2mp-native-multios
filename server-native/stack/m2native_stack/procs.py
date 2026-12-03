@@ -137,8 +137,11 @@ class WindowsChild(Child):
     def kill_group(self):
         if self._job:
             self._api.end_job(self._job)
-        else:	# the job is closed already (end_group): at least the child itself
-            self._api.terminate_process(self.pid)
+        else:	# the job is closed already (end_group): at least the child itself, through the handle Popen holds
+            try:
+                self._popen.kill()
+            except OSError:
+                pass
 
     def end_group(self):
         """What the child left running in its job ends with it. Unlike SIGTERM on POSIX this is immediate: the
@@ -160,6 +163,8 @@ class _WinApi:
     ACCESS_DENIED = 5
     KILL_ON_JOB_CLOSE = 0x2000
     EXTENDED_LIMIT_INFORMATION = 9
+    SNAP_THREADS = 0x4	# TH32CS_SNAPTHREAD
+    SUSPEND_RESUME = 0x0002	# THREAD_SUSPEND_RESUME
 
     def __init__(self):
         import ctypes
@@ -183,6 +188,14 @@ class _WinApi:
         k.AssignProcessToJobObject.argtypes = (wintypes.HANDLE, wintypes.HANDLE)
         k.TerminateJobObject.argtypes = (wintypes.HANDLE, wintypes.UINT)
         k.GenerateConsoleCtrlEvent.argtypes = (wintypes.DWORD, wintypes.DWORD)
+        k.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+        k.CreateToolhelp32Snapshot.argtypes = (wintypes.DWORD, wintypes.DWORD)
+        k.Thread32First.argtypes = (wintypes.HANDLE, wintypes.LPVOID)
+        k.Thread32Next.argtypes = (wintypes.HANDLE, wintypes.LPVOID)
+        k.OpenThread.restype = wintypes.HANDLE
+        k.OpenThread.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+        k.ResumeThread.restype = wintypes.DWORD
+        k.ResumeThread.argtypes = (wintypes.HANDLE,)
         self.k = k
 
     def is_alive(self, pid):
@@ -266,6 +279,37 @@ class _WinApi:
         if job:
             self.k.TerminateJobObject(job, 1)
 
+    def resume(self, pid):
+        """Lets a process started with CREATE_SUSPENDED run: resumes its threads (a new process has one). Popen
+        closes the thread handle it gets, so the thread is found by its process in a snapshot of all threads."""
+        ctypes = self.ctypes
+        from ctypes import wintypes
+
+        class ThreadEntry(ctypes.Structure):
+            _fields_ = [("dwSize", wintypes.DWORD), ("cntUsage", wintypes.DWORD), ("th32ThreadID", wintypes.DWORD),
+                        ("th32OwnerProcessID", wintypes.DWORD), ("tpBasePri", wintypes.LONG),
+                        ("tpDeltaPri", wintypes.LONG), ("dwFlags", wintypes.DWORD)]
+
+        snap = self.k.CreateToolhelp32Snapshot(self.SNAP_THREADS, 0)
+        if not snap or snap == ctypes.c_void_p(-1).value:
+            return False
+        resumed = 0
+        try:
+            entry = ThreadEntry()
+            entry.dwSize = ctypes.sizeof(entry)
+            more = self.k.Thread32First(snap, ctypes.byref(entry))
+            while more:
+                if entry.th32OwnerProcessID == pid:
+                    thread = self.k.OpenThread(self.SUSPEND_RESUME, False, entry.th32ThreadID)
+                    if thread:
+                        if self.k.ResumeThread(thread) != 0xFFFFFFFF:
+                            resumed += 1
+                        self.k.CloseHandle(thread)
+                more = self.k.Thread32Next(snap, ctypes.byref(entry))
+        finally:
+            self.k.CloseHandle(snap)
+        return resumed > 0
+
     def last_error(self):
         return self.ctypes.get_last_error()
 
@@ -277,6 +321,7 @@ class WindowsBackend(ProcessBackend):
     NEW_GROUP = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x200)
     NEW_CONSOLE = getattr(subprocess, "CREATE_NEW_CONSOLE", 0x10)
     BREAKAWAY = 0x01000000	# CREATE_BREAKAWAY_FROM_JOB: a runner outlives the stackctl that started it
+    SUSPENDED = 0x4	# CREATE_SUSPENDED: a service only runs once it is in its job
     USE_SHOW_WINDOW = 0x1	# STARTF_USESHOWWINDOW
     SW_HIDE = 0
 
@@ -315,15 +360,40 @@ class WindowsBackend(ProcessBackend):
         # a runner's job is closed with it, and the job ends the command and what it started
         self.api.terminate_process(pid)
 
+    def _discard(self, popen, seconds=10):
+        """Ends a child that must not run, through the handle Popen already holds (no new handle that could be
+        refused), and waits a bounded time. False when it is still there."""
+        try:
+            popen.kill()
+        except OSError:
+            pass
+        try:
+            popen.wait(timeout=seconds)
+        except subprocess.TimeoutExpired:
+            return False
+        finally:
+            if popen.stdout:	# the pipe of a child that never ran is not read by anyone
+                try:
+                    popen.stdout.close()
+                except OSError:
+                    pass
+        return True
+
     def start_child(self, argv, env, cwd):
+        # started suspended and let run only once it is in its job: nothing it starts can escape the job
         popen = subprocess.Popen(argv, env=env, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                 stderr=subprocess.STDOUT, creationflags=self.NEW_GROUP)
+                                 stderr=subprocess.STDOUT, creationflags=self.NEW_GROUP | self.SUSPENDED)
         child = WindowsChild(popen, self.api)
         if not child._job:
             # without its job the service could leave processes behind that no stop reaches: do not run it
-            self.api.terminate_process(popen.pid)
-            popen.wait()
-            raise OSError(f"no job object for {argv[0]} (error {self.api.last_error()})")
+            error = self.api.last_error()
+            left = "" if self._discard(popen) else f"; process {popen.pid} could not be ended"
+            raise OSError(f"no job object for {argv[0]} (error {error}){left}")
+        if not self.api.resume(popen.pid):
+            error = self.api.last_error()
+            child.end_group()
+            left = "" if self._discard(popen) else f"; process {popen.pid} could not be ended"
+            raise OSError(f"{argv[0]} could not be resumed after joining its job (error {error}){left}")
         return child
 
     def on_stop_request(self, handler):

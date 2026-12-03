@@ -226,18 +226,31 @@ class RunnerStartFailureTests(unittest.TestCase):
 
 
 class WindowsJobTests(unittest.TestCase):
-    """WindowsBackend.start_child without a job object: the child is ended and the start fails (checked everywhere
-    with a stand-in for the kernel calls; the CI job stack-windows runs the real ones)."""
+    """WindowsBackend.start_child: the service starts suspended, joins its job and only then runs; without a job, or
+    when it cannot be resumed, it is ended and the start fails. Checked everywhere with a stand-in for the kernel
+    calls; on Windows (CI job stack-windows) also with the real ones."""
 
     class Api:
-        def __init__(self):
-            self.terminated = []
+        def __init__(self, job="job", resumes=True):
+            self.job, self.resumes = job, resumes
+            self.calls = []
 
         def job_for(self, popen):
-            return None
+            self.calls.append(("job", popen.pid))
+            return self.job
+
+        def resume(self, pid):
+            self.calls.append(("resume", pid))
+            return self.resumes
 
         def terminate_process(self, pid):
-            self.terminated.append(pid)
+            self.calls.append(("terminate", pid))
+
+        def end_job(self, job):
+            self.calls.append(("end_job", job))
+
+        def close(self, handle):
+            self.calls.append(("close", handle))
 
         def last_error(self):
             return 5
@@ -245,22 +258,79 @@ class WindowsJobTests(unittest.TestCase):
     class Popen:
         pid = 4321
         stdout = None
+        flags = None
+        ends = True	# False: the process stays although it was killed
+        events = []
 
         def __init__(self, *args, **kwargs):
-            self.waited = False
+            type(self).flags = kwargs.get("creationflags")
+            type(self).events = []
+            self.stdout = type(self).Pipe()
+            type(self).last = self
 
-        def wait(self):
-            self.waited = True
+        def kill(self):
+            self.events.append("kill")
+
+        class Pipe:
+            closed = False
+
+            def close(self):
+                self.closed = True
+
+        def wait(self, timeout=None):
+            self.events.append(("wait", timeout))
+            if not self.ends:
+                raise procs.subprocess.TimeoutExpired("x", timeout)
+
+    def start(self, api, ends=True):
+        from unittest import mock
+        self.Popen.ends = ends
+        backend = procs.WindowsBackend.__new__(procs.WindowsBackend)
+        backend.api = api
+        with mock.patch.object(procs.subprocess, "Popen", self.Popen):
+            return backend.start_child(["mariadbd"], {}, None)
+
+    def test_suspended_until_in_its_job(self):
+        api = self.Api()
+        child = self.start(api)
+        self.assertTrue(self.Popen.flags & procs.WindowsBackend.SUSPENDED)
+        self.assertTrue(self.Popen.flags & procs.WindowsBackend.NEW_GROUP)
+        self.assertEqual(api.calls, [("job", 4321), ("resume", 4321)])
+        self.assertEqual(child._job, "job")
 
     def test_no_job_means_no_service(self):
-        from unittest import mock
-        backend = procs.WindowsBackend.__new__(procs.WindowsBackend)
-        backend.api = self.Api()
-        with mock.patch.object(procs.subprocess, "Popen", self.Popen):
-            with self.assertRaises(OSError) as raised:
-                backend.start_child(["mariadbd"], {}, None)
+        api = self.Api(job=None)
+        with self.assertRaises(OSError) as raised:
+            self.start(api)
         self.assertIn("no job object for mariadbd", str(raised.exception))
-        self.assertEqual(backend.api.terminated, [4321])
+        self.assertNotIn("could not be ended", str(raised.exception))
+        # ended through the handle Popen holds, never through a new handle by pid; the wait is bounded
+        self.assertEqual(api.calls, [("job", 4321)])
+        self.assertEqual(self.Popen.events, ["kill", ("wait", 10)])
+        self.assertTrue(self.Popen.last.stdout.closed)
+
+    def test_a_child_that_does_not_end_is_reported_without_waiting_for_ever(self):
+        api = self.Api(job=None)
+        with self.assertRaises(OSError) as raised:
+            self.start(api, ends=False)
+        self.assertIn("process 4321 could not be ended", str(raised.exception))
+        self.assertEqual(self.Popen.events, ["kill", ("wait", 10)])
+
+    def test_not_resumed_means_no_service(self):
+        api = self.Api(resumes=False)
+        with self.assertRaises(OSError) as raised:
+            self.start(api)
+        self.assertIn("could not be resumed", str(raised.exception))
+        self.assertEqual(api.calls, [("job", 4321), ("resume", 4321), ("end_job", "job"), ("close", "job")])
+        self.assertEqual(self.Popen.events, ["kill", ("wait", 10)])
+
+    @unittest.skipUnless(sys.platform == "win32", "the kernel calls exist on Windows only")
+    def test_real_suspended_start_runs(self):
+        child = procs.WindowsBackend().start_child([sys.executable, "-c", "print('running')"], None, None)
+        out = child.stream.read()	# ends only when the process ran and closed its output
+        self.assertEqual(child.wait(), 0)
+        child.end_group()
+        self.assertIn(b"running", out)
 
 
 class PlatformTests(unittest.TestCase):
@@ -318,6 +388,19 @@ class PlatformTests(unittest.TestCase):
             self.osdeps.running_as_root = saved
         self.osdeps.WINDOWS = True
         self.assertFalse(self.osdeps.running_as_root())
+
+    def test_a_socket_path_too_long_is_refused_before_the_start(self):
+        from m2native_stack import database
+        self.osdeps.WINDOWS = False
+        limit = self.osdeps.socket_path_limit()
+        self.assertIn(limit, (103, 107))
+        database.check_socket_path("/" + "s" * (limit - 1))
+        with self.assertRaises(DatabaseError) as raised:
+            database.check_socket_path("/" + "s" * limit)
+        self.assertIn("shorter stack.dir", str(raised.exception))
+        self.osdeps.WINDOWS = True
+        self.assertIsNone(self.osdeps.socket_path_limit())
+        database.check_socket_path("C:/" + "s" * 300)
 
     def test_the_backend_fits_the_system(self):
         from m2native_stack import procs
@@ -417,6 +500,11 @@ cat >> "$FAKE_LOG"
 """
 
 
+# The stand-in client is a shell script; on Windows stackctl looks for mariadb.exe and cannot run a script, so the tests
+# that need the client run on Linux and macOS only. On Windows, DatabaseTests imports into the real private server.
+FAKE_CLIENT_RUNS = sys.platform != "win32"
+
+
 class DatabaseImportTests(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.mkdtemp()
@@ -453,6 +541,7 @@ class DatabaseImportTests(unittest.TestCase):
         with open(self.log) as f:
             return f.read()
 
+    @unittest.skipUnless(FAKE_CLIENT_RUNS, "the stand-in client is a shell script")
     def test_folder_is_read_sorted_and_gz_is_unpacked(self):
         result = self.run_import("-d", "account", self.sql)
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -464,6 +553,7 @@ class DatabaseImportTests(unittest.TestCase):
         self.assertIn("CREATE DATABASE IF NOT EXISTS `account`", log)
         self.assertIn("mariadb.sock account", log)	# the connection, then the default database
 
+    @unittest.skipUnless(FAKE_CLIENT_RUNS, "the stand-in client is a shell script")
     def test_files_keep_the_given_order_and_need_no_database_name(self):
         first = os.path.join(self.sql, "b.sql")
         second = os.path.join(self.sql, "a.sql")
@@ -483,11 +573,13 @@ class DatabaseImportTests(unittest.TestCase):
                 self.assertTrue(result.stderr.startswith("stackctl:"))
         self.assertFalse(os.path.exists(self.log))
 
+    @unittest.skipUnless(FAKE_CLIENT_RUNS, "the stand-in client is a shell script")
     def test_client_failure_is_reported(self):
         result = self.run_import(os.path.join(self.sql, "a.sql"), fail=True)
         self.assertEqual(result.returncode, 1)
         self.assertIn("a.sql failed: boom", result.stderr)
 
+    @unittest.skipUnless(FAKE_CLIENT_RUNS, "the stand-in client is a shell script")
     def test_sql_reads_stdin_and_names_the_database(self):
         env = dict(os.environ, FAKE_LOG=self.log)
         result = subprocess.run([sys.executable, STACKCTL, "-c", self.config, "db", "sql", "-d", "account"], input="SELECT 5;\n",

@@ -1,0 +1,7 @@
+# SHA-256 (line ends normalised to LF) of files of the client source, relative to the folder that holds
+# UserInterface/ and EterLib/. The first block identifies the base; the patches add every file they touch.
+# identity
+5fb8ac85d245676c8a27f2033122a9c96e9157839782e37f96744ad264c63084  UserInterface/Locale_inc.h
+2b9e16c0078357b4d22aa08ef40ccc93f64c41eecdc7f7a110485fe6759fc363  UserInterface/StdAfx.h
+f595acda8c18abee0caa7b4d674f8f4609888cb42bb30aeb0bb09a934a79ec80  EterBase/StdAfx.h
+4634e3ad90eb58d168264a425034276cddeb3ad748c4557117b7270cf001457d  UserInterface/UserInterface.cpp

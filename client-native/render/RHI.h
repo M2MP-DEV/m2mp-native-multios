@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // RHI.h - backend-neutral render hardware interface.
-// Plain C++20, no platform headers. Backends: D3D11 (today), later SDL3 GPU,
-// WebGPU, GLES3/GL3.3.
+// Plain C++20, no platform headers. Backends: D3D11, SDL3 GPU, GLES3 (WebGL2),
+// later WebGPU.
 #pragma once
 
 #include <array>
@@ -171,7 +171,7 @@ namespace rhi
 		std::array<uint16_t, 4> strides{}; // per slot
 	};
 
-	enum class ShaderFormat : uint8_t { DXBC, DXIL, SPIRV, MSL, MetalLib };
+	enum class ShaderFormat : uint8_t { DXBC, DXIL, SPIRV, MSL, MetalLib, GLSL }; // GLSL: OpenGL ES 3.00 source text
 
 	// Raw shader for special cases (SpeedTree). The uber-shader variants come
 	// from the backend's shader pack instead (PipelineDesc::ffLayout/ffStages).
@@ -297,7 +297,8 @@ namespace rhi
 	{
 		Backend backend = Backend::D3D11;
 		Api api = Api::Auto;              // SDL3 GPU only
-		const char* shaderPack = nullptr; // SDL3 GPU: path of the compiled uber-shader pack
+		const char* shaderPack = nullptr; // SDL3 GPU, GLES3: folder of the compiled uber-shader pack
+		void* window = nullptr;           // GLES3: SDL_Window* (SDL_WINDOW_OPENGL) that gets the context; null = hidden window
 		FeatureLevel minFeatureLevel = FeatureLevel::Level_9_3;
 		FeatureLevel maxFeatureLevel = FeatureLevel::Level_11_1; // cap for low-end tests
 		bool software = false;        // WARP / software rasterizer

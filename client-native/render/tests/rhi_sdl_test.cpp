@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: MIT
-// rhi_sdl_test - end-to-end test of the SDL3 GPU backend with the uber-shader:
+// rhi_sdl_test - end-to-end test of the SDL3 GPU and GLES3 backends with the uber-shader:
 // DX9 states -> FFTranslator -> pipeline/sampler/constants -> draw into an
 // offscreen target -> read back -> check pixels. Then a few frames to a window.
-// Runs on Windows (D3D12/Vulkan), Linux (Vulkan) and macOS (Metal).
-//   rhi_sdl_test [--api d3d12|vulkan|metal] [--pack <folder>] [--show] [--frames N] [--out file.ppm]
+// SDL3 GPU runs on Windows (D3D12/Vulkan), Linux (Vulkan) and macOS (Metal);
+// GLES3 in the browser (WebGL2, Emscripten build) and on OpenGL ES 3.0 drivers.
+//   rhi_sdl_test [--backend sdl3gpu|gles3] [--api d3d12|vulkan|metal] [--pack <folder>] [--show] [--frames N] [--out file.ppm]
+//                [--decode-bc]   (GLES3: decode BC textures on the CPU, as on devices without S3TC)
+// In the browser the arguments come from the page address: m2mp-rhi-test.html?--decode-bc
 #include "../RHI.h"
 #include "../ff/FFTranslator.h"
 
@@ -110,6 +113,9 @@ int main(int argc, char** argv)
 	DeviceDesc dd;
 	dd.backend = Backend::SDL3GPU;
 	dd.shaderPack = "shaders";
+#if defined(__EMSCRIPTEN__)
+	dd.backend = Backend::GLES3;   // the browser has WebGL2 only
+#endif
 	bool show = false;
 	int frames = 30;
 	const char* outFile = nullptr;
@@ -120,18 +126,31 @@ int main(int argc, char** argv)
 			const char* a = argv[++i];
 			dd.api = !strcmp(a, "d3d12") ? Api::D3D12 : !strcmp(a, "vulkan") ? Api::Vulkan : !strcmp(a, "metal") ? Api::Metal : Api::Auto;
 		}
+		else if (!strcmp(argv[i], "--backend") && i + 1 < argc)
+			dd.backend = !strcmp(argv[++i], "gles3") ? Backend::GLES3 : Backend::SDL3GPU;
 		else if (!strcmp(argv[i], "--pack") && i + 1 < argc) dd.shaderPack = argv[++i];
 		else if (!strcmp(argv[i], "--show")) show = true;
 		else if (!strcmp(argv[i], "--frames") && i + 1 < argc) frames = atoi(argv[++i]);
 		else if (!strcmp(argv[i], "--out") && i + 1 < argc) outFile = argv[++i];
 		else if (!strcmp(argv[i], "--debug")) dd.debug = true;
+		else if (!strcmp(argv[i], "--decode-bc")) SDL_SetHint("M2MP_GLES3_DECODE_BC", "1"); // GLES3: BC without S3TC
 	}
 
 	if (!SDL_Init(SDL_INIT_VIDEO)) { std::printf("FAIL: SDL_Init: %s\n", SDL_GetError()); return 1; }
+	const uint32_t W = 256, H = 256;
+	// GLES3: the context lives on the window, so it exists before the device
+	SDL_Window* window = nullptr;
+	if (dd.backend == Backend::GLES3)
+	{
+		window = SDL_CreateWindow("rhi_sdl_test", int(W), int(H), SDL_WINDOW_OPENGL | (show ? 0 : SDL_WINDOW_HIDDEN));
+		if (!window) { std::printf("FAIL: window: %s\n", SDL_GetError()); return 1; }
+		dd.window = window;
+	}
 	std::string err;
 	auto device = CreateDevice(dd, &err);
 	if (!device) { std::printf("FAIL: device: %s\n", err.c_str()); return 1; }
-	std::printf("backend=%s api=%s bc=%d border=%d\n", ToString(device->GetBackend()), device->Caps().apiName.c_str(),
+	std::printf("backend=%s api=%s adapter=%s bc=%d border=%d\n", ToString(device->GetBackend()), device->Caps().apiName.c_str(),
+		device->Caps().adapterName.c_str(),
 		int(device->Caps().bcTextures), int(device->Caps().samplerBorder));
 
 	Ctx c;
@@ -148,7 +167,6 @@ int main(int argc, char** argv)
 	const SubresourceData tsd{ texels, 8, 16 };
 	auto checker = device->CreateTexture(td, std::span<const SubresourceData>(&tsd, 1));
 
-	const uint32_t W = 256, H = 256;
 	TextureDesc rt; rt.format = Format::RGBA8_UNorm; rt.usage = TextureUsage::RenderTarget | TextureUsage::Sampled; rt.width = W; rt.height = H;
 	auto target = device->CreateTexture(rt);
 	if (!c.cbTransforms || !c.cbState || !c.ring || !checker || !target) { std::printf("FAIL: resources: %s\n", device->LastError().c_str()); return 1; }
@@ -206,6 +224,12 @@ int main(int argc, char** argv)
 	}
 	std::vector<uint8_t> img;
 	if (!device->ReadTexture(target.get(), img)) { std::printf("FAIL: readback: %s\n", device->LastError().c_str()); return 1; }
+	{
+		// checksum of the whole image: equal on two backends = the same picture
+		uint32_t fnv = 2166136261u;
+		for (uint8_t b : img) fnv = (fnv ^ b) * 16777619u;
+		std::printf("image %ux%u fnv1a=%08x\n", W, H, fnv);
+	}
 	CheckPixel(img, W, 10, 10, 255, 255, 0, "RHW quad, vertex colour");
 	CheckPixel(img, W, 160, 64, 255, 0, 0, "checker top-left = red");
 	CheckPixel(img, W, 220, 64, 0, 255, 0, "checker top-right = green");
@@ -267,6 +291,83 @@ int main(int argc, char** argv)
 			c.samples = 1;
 		}
 	}
+	// Texture formats: BGRA8 (D3DCOLOR order) on the left, BC1 (DXT1) on the right.
+	{
+		const uint32_t bgra[4] = { 0xFFFF0000, 0xFF00FF00, 0xFF0000FF, 0xFFFFFFFF }; // B,G,R,A bytes: red, green / blue, white
+		TextureDesc bd; bd.format = Format::BGRA8_UNorm; bd.width = bd.height = 2;
+		const SubresourceData bsd{ bgra, 8, 16 };
+		auto texBgra = device->CreateTexture(bd, std::span<const SubresourceData>(&bsd, 1));
+		// one 4x4 block: colour 0 red, colour 1 blue; rows 0-1 index 0, rows 2-3 index 1
+		const uint8_t bc1[8] = { 0x00, 0xF8, 0x1F, 0x00, 0x00, 0x00, 0x55, 0x55 };
+		TextureDesc cd; cd.format = Format::BC1_UNorm; cd.width = cd.height = 4;
+		const SubresourceData csd{ bc1, 8, 8 };
+		auto texBc1 = device->CreateTexture(cd, std::span<const SubresourceData>(&csd, 1));
+		auto fmtTarget = device->CreateTexture(rt);
+		if (!texBgra || !texBc1 || !fmtTarget) { std::printf("FAIL: format textures: %s\n", device->LastError().c_str()); ++g_fail; }
+		else
+		{
+			c.tr.SetFVF(FVF_XYZ | (1 << FVF_TEXCOUNT_SHIFT));
+			c.tr.SetTextureStageState(0, TSS_COLORARG2, TA_CURRENT);
+			c.tr.SetTextureStageState(0, TSS_ALPHAARG2, TA_CURRENT);
+			c.tr.SetRenderState(RS_ALPHABLENDENABLE, 0);
+			auto quad = [&](CommandList& cmd, float x0, float x1, Texture* t)
+			{
+				const VtxXYZ v[6] = {
+					{ x0, 0, 0.5f, 0, 0 }, { x1, 0, 0.5f, 1, 0 }, { x0, 256, 0.5f, 0, 1 },
+					{ x1, 0, 0.5f, 1, 0 }, { x1, 256, 0.5f, 1, 1 }, { x0, 256, 0.5f, 0, 1 } };
+				c.DrawUP(cmd, PT_TRIANGLELIST, 2, v, sizeof(VtxXYZ), t);
+			};
+			auto& cmd = device->BeginFrame();
+			RenderPassDesc pass;
+			pass.color[0].target = fmtTarget.get();
+			cmd.BeginRenderPass(pass);
+			quad(cmd, 0, 128, texBgra.get());
+			quad(cmd, 128, 256, texBc1.get());
+			cmd.EndRenderPass();
+			device->EndFrame();
+			std::vector<uint8_t> fmtImage;
+			if (!device->ReadTexture(fmtTarget.get(), fmtImage)) { std::printf("FAIL: format readback: %s\n", device->LastError().c_str()); ++g_fail; }
+			else
+			{
+				CheckPixel(fmtImage, W, 32, 64, 255, 0, 0, "BGRA8 top-left = red");
+				CheckPixel(fmtImage, W, 96, 64, 0, 255, 0, "BGRA8 top-right = green");
+				CheckPixel(fmtImage, W, 32, 200, 0, 0, 255, "BGRA8 bottom-left = blue");
+				CheckPixel(fmtImage, W, 192, 32, 255, 0, 0, "BC1 rows 0-1 = red");
+				CheckPixel(fmtImage, W, 192, 224, 0, 0, 255, "BC1 rows 2-3 = blue");
+			}
+			// 16-bit formats of the low quality setting, one texel each: 565 red, 1555 green, 4444 blue
+			const uint16_t t565 = 0xF800, t1555 = 0x83E0, t4444 = 0xF00F;
+			const Format f16[3] = { Format::B5G6R5_UNorm, Format::B5G5R5A1_UNorm, Format::B4G4R4A4_UNorm };
+			const uint16_t* d16[3] = { &t565, &t1555, &t4444 };
+			std::unique_ptr<Texture> tex16[3];
+			for (int i = 0; i < 3; ++i)
+			{
+				TextureDesc d; d.format = f16[i]; d.width = d.height = 1;
+				const SubresourceData sd{ d16[i], 2, 2 };
+				tex16[i] = device->CreateTexture(d, std::span<const SubresourceData>(&sd, 1));
+				if (!tex16[i]) { std::printf("FAIL: 16-bit texture %d: %s\n", i, device->LastError().c_str()); ++g_fail; }
+			}
+			if (tex16[0] && tex16[1] && tex16[2])
+			{
+				auto& cmd2 = device->BeginFrame();
+				RenderPassDesc pass2;
+				pass2.color[0].target = fmtTarget.get();
+				cmd2.BeginRenderPass(pass2);
+				quad(cmd2, 0, 85, tex16[0].get());
+				quad(cmd2, 85, 170, tex16[1].get());
+				quad(cmd2, 170, 256, tex16[2].get());
+				cmd2.EndRenderPass();
+				device->EndFrame();
+				if (device->ReadTexture(fmtTarget.get(), fmtImage))
+				{
+					CheckPixel(fmtImage, W, 40, 128, 255, 0, 0, "B5G6R5 = red");
+					CheckPixel(fmtImage, W, 128, 128, 0, 255, 0, "B5G5R5A1 = green");
+					CheckPixel(fmtImage, W, 210, 128, 0, 0, 255, "B4G4R4A4 = blue");
+				}
+				else { std::printf("FAIL: 16-bit readback\n"); ++g_fail; }
+			}
+		}
+	}
 	if (outFile)
 	{
 		if (FILE* f = std::fopen(outFile, "wb"))
@@ -279,7 +380,7 @@ int main(int argc, char** argv)
 	std::printf("pipelines created: %u\n", c.pipelineMisses);
 
 	// ----- window frames (swapchain)
-	SDL_Window* window = SDL_CreateWindow("rhi_sdl_test", int(W), int(H), show ? 0 : SDL_WINDOW_HIDDEN);
+	if (!window) window = SDL_CreateWindow("rhi_sdl_test", int(W), int(H), show ? 0 : SDL_WINDOW_HIDDEN);
 	auto swap = window ? device->CreateSwapchain(SwapchainDesc{ window, W, H }) : nullptr;
 	int presented = 0;
 	if (!swap) { std::printf("FAIL: swapchain: %s\n", device->LastError().c_str()); ++g_fail; }

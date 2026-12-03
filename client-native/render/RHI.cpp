@@ -8,6 +8,9 @@
 #ifdef M2_RHI_SDL3GPU
 #include "SDL3GPU/SDLGPUDevice.h"
 #endif
+#ifdef M2_RHI_GLES3
+#include "GLES3/GLES3Device.h"
+#endif
 
 namespace rhi
 {
@@ -45,6 +48,10 @@ namespace rhi
 #ifdef M2_RHI_SDL3GPU
 		if (desc.backend == Backend::SDL3GPU)
 			return sdlgpu::CreateSDLGPUDevice(desc, error);
+#endif
+#ifdef M2_RHI_GLES3
+		if (desc.backend == Backend::GLES3)
+			return gles3::CreateGLES3Device(desc, error);
 #endif
 		if (error) *error = std::string("backend not built in: ") + ToString(desc.backend);
 		return nullptr;

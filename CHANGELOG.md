@@ -5,6 +5,19 @@ The format follows [Keep a Changelog](https://keepachangelog.com/), and the proj
 
 ## [Unreleased]
 
+### Added
+- `client-native/render/GLES3/`: GLES3 backend of the RHI for OpenGL ES 3.0, in the browser WebGL2 (Emscripten), with the uber-shader as GLSL ES 3.00. Render targets keep the Direct3D row order, BGRA and the 16-bit formats are converted on upload, BC1/2/3 go to S3TC or are decoded on the CPU when the driver lacks it, multisample targets are resolved at the end of the pass. Option `M2N_RENDER_GLES3`; `RHI.h` gains `ShaderFormat::GLSL` and `DeviceDesc::window`. `build_shaders.py --formats glsl` writes `ff_uber.glsl.pack` (part of the default formats). `rhi_sdl_test --backend gles3` runs the same scene and pixel checks, plus new checks of BGRA8, BC1 and the 16-bit formats on both backends and a checksum of the whole image; in Chrome (ANGLE on Metal and SwiftShader) the image is bit for bit the one of SDL3 GPU on Metal. Not verified on a native OpenGL ES driver.
+- `reference/ms59-client/`: the start of the client reference on a client source you bring yourself (MartySama 5.9 package, identified by the SHA-256 of its archive and four file checksums); no patch yet. `tools/prepare_source.py --client <folder>` finds the client folder, copies it, verifies `files.sha256.tsv` and applies `patches/client/`; `--base` and `--client` work alone or together. Tests in `tests/python/test_reference.py`.
+- `docs/server-setup.md`: from a fresh macOS, Linux or Windows machine to a tested server core and a running demo stack with the private database.
+- `docs/troubleshooting.md`: messages of `stackctl`, the private database and the core build, and what to do, with notes per system.
+- `server-native/README.md`: what the server side contains and where to start.
+
+### Fixed
+- `tests/python/test_stackctl.py`: the four import tests that use a shell script as stand-in for the `mariadb` client are skipped on Windows, where `stackctl` looks for `mariadb.exe` and cannot run a script (they reported "the database is not running"). The import on Windows is covered by `DatabaseTests` against the real private server.
+- `stackctl` on Windows: a service that may not run (no job object, or not resumed) is ended through the handle `Popen` already holds, and the wait for it is limited to 10 seconds; before, a refused new handle left the start waiting for ever. The message says when the process could not be ended. Its output pipe is closed as well.
+- `stackctl` refuses a stack folder so deep that the database socket path exceeds what the system takes (103 bytes on macOS, 107 on Linux) with a message before the start; before, MariaDB stopped at once and the start only timed out. The configuration of the database is now also written when an earlier first start stopped after the data folder was made.
+- `stackctl` on Windows starts every service suspended, puts it into its job object and only then lets it run, so nothing the service starts in its first moments can stay outside the job. A service that cannot be resumed is ended and logged like one without a job. Tests in `tests/python/test_stackctl.py`, on Windows also with the real kernel calls (CI job `stack-windows`).
+
 ## [0.2.0] - 2026-12-03
 
 ### Added

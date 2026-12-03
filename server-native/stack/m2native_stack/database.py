@@ -52,6 +52,16 @@ def check_server_user(options):
                             "database.options, for example \"user=mysql\"")
 
 
+def check_socket_path(socket):
+    """MariaDB stops at once when its socket path is longer than the system allows, and the start only times out;
+    say so before the start."""
+    limit = osdeps.socket_path_limit()
+    length = len(os.fsencode(socket))
+    if limit and length > limit:
+        raise DatabaseError(f"the database socket {socket} is {length} bytes long, but this system takes at most "
+                            f"{limit}: use a shorter stack.dir (or move the stack file to a shorter path)")
+
+
 class Database:
     def __init__(self, stack):
         self.stack = stack
@@ -72,6 +82,7 @@ class Database:
 
     def write_config(self):
         check_server_user(self.settings.options)
+        check_socket_path(self.socket)
         os.makedirs(os.path.dirname(self.config), exist_ok=True)
         os.makedirs(os.path.dirname(self.socket), exist_ok=True)
         p = osdeps.config_path
@@ -118,10 +129,11 @@ class Database:
 
     # -- first start ---------------------------------------------------------------------------------------------
     def install(self, log):
-        """Creates the data folder; the root account has no password until set_password()."""
+        """Creates the data folder; the root account has no password until set_password(). The configuration is
+        written (and checked) also when a first start stopped after the data folder was made."""
+        self.write_config()
         if self.initialised():
             return False
-        self.write_config()
         os.makedirs(self.data, exist_ok=True)
         installer = find_binary(INSTALL_NAMES, self.settings.basedir)
         command = osdeps.install_command(installer, self.config, self.basedir(), self.data, self.settings.port)

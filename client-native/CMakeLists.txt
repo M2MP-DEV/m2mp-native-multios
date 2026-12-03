@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Client platform layer (window, events, clock, paths, settings, network, worker thread, crash log, protected
-# secrets), the Windows compatibility headers for Linux and macOS and the render layer (RHI with the SDL3 GPU backend
-# and a Direct3D 9 bridge onto it). No header of an engine is used.
+# secrets), the Windows compatibility headers for Linux and macOS and the render layer (RHI with the SDL3 GPU and GLES3
+# backends and a Direct3D 9 bridge onto it). No header of an engine is used.
 # Use from another project with add_subdirectory(); link m2native::platform and, outside Windows, m2native::wincompat;
 # with M2N_RENDER also m2native::rhi and m2native::d3d9bridge.
 #
@@ -20,6 +20,8 @@
 #   M2N_MINIAUDIO_DIR       folder of miniaudio 0.11.22 (miniaudio.h, stb_vorbis.c, extras/decoders/libopus)
 #   M2N_XIPH_DIR            folder with libogg-1.3.5, opus-1.5.2 and opusfile-0.12
 #   M2N_RENDER_SDL3GPU      ON: SDL3 GPU backend of the RHI (Metal, Vulkan, Direct3D 12), default ON with M2N_RENDER
+#   M2N_RENDER_GLES3        ON: GLES3 backend of the RHI (OpenGL ES 3.0 through SDL3, WebGL2 under Emscripten),
+#                           default OFF
 #   M2N_CLIENT_BUILD_TESTS  ON: build and register the offline tests (default ON when this is the top project)
 cmake_minimum_required(VERSION 3.20)
 
@@ -51,6 +53,7 @@ set(M2N_SPEEDTREE_INCLUDE_DIR "" CACHE PATH "Folder of SpeedTreeRT.h (SpeedTreeR
 set(M2N_MINIAUDIO_DIR "" CACHE PATH "Folder of miniaudio (sound engine)")
 set(M2N_XIPH_DIR "" CACHE PATH "Folder of libogg, opus and opusfile (sound engine)")
 option(M2N_RENDER_SDL3GPU "SDL3 GPU backend of the RHI" ON)
+option(M2N_RENDER_GLES3 "GLES3 backend of the RHI (OpenGL ES 3.0, WebGL2)" OFF)
 option(M2N_CLIENT_BUILD_TESTS "Build the offline tests" ${_m2n_top})
 
 set(_m2n_dir ${CMAKE_CURRENT_SOURCE_DIR})
@@ -99,7 +102,7 @@ if(APPLE)
   target_link_libraries(m2native_platform PUBLIC "-framework Security" "-framework CoreFoundation" "-framework IOKit")
 endif()
 set(_m2n_sdl3 "${M2N_SDL3_TARGET}")
-if(NOT _m2n_sdl3 AND (M2N_PLATFORM_SDL3 OR (M2N_RENDER AND M2N_RENDER_SDL3GPU)))
+if(NOT _m2n_sdl3 AND (M2N_PLATFORM_SDL3 OR (M2N_RENDER AND (M2N_RENDER_SDL3GPU OR M2N_RENDER_GLES3))))
   find_package(SDL3 3.2 CONFIG REQUIRED)
   set(_m2n_sdl3 SDL3::SDL3)
 endif()
@@ -160,6 +163,11 @@ if(M2N_RENDER)
     if(NOT WIN32)
       target_link_libraries(m2native_d3d9bridge PRIVATE m2native_wincompat)
     endif()
+  endif()
+  if(M2N_RENDER_GLES3)
+    target_sources(m2native_rhi PRIVATE render/GLES3/GLES3Device.cpp)
+    target_link_libraries(m2native_rhi PUBLIC ${_m2n_sdl3})
+    target_compile_definitions(m2native_rhi PUBLIC M2_RHI_GLES3)
   endif()
   if(MSVC)
     target_compile_options(m2native_rhi PRIVATE /W4 /permissive- /utf-8)
@@ -237,7 +245,7 @@ if(M2N_CLIENT_BUILD_TESTS AND M2N_RENDER)
   add_executable(m2native_ff_translator_test render/tests/ff_translator_test.cpp)
   target_link_libraries(m2native_ff_translator_test PRIVATE m2native_rhi)
   add_test(NAME ff_translator COMMAND m2native_ff_translator_test)
-  if(M2N_RENDER_SDL3GPU)
+  if(M2N_RENDER_SDL3GPU OR M2N_RENDER_GLES3)
     # needs a GPU and a window: built, not registered as an offline test
     add_executable(m2native_rhi_sdl_test render/tests/rhi_sdl_test.cpp)
     target_link_libraries(m2native_rhi_sdl_test PRIVATE m2native_rhi)

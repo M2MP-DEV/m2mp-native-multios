@@ -2,9 +2,9 @@
 # Fixed-function uber-shader
 
 Replacement of the Direct3D 9 fixed-function pipeline for the RHI. One HLSL source is compiled into vertex and pixel
-shader variants for every backend: DXIL for Direct3D 12 (dxc), SPIR-V for Vulkan (glslang) and MSL for Metal
-(SPIRV-Cross from the SPIR-V). `build_shaders.py` writes one shader pack per format; the client loads it at run time
-from `<working directory>/shaders`.
+shader variants for every backend: DXIL for Direct3D 12 (dxc), SPIR-V for Vulkan (glslang), MSL for Metal and GLSL ES
+3.00 for the GLES3 backend (WebGL2), the last two through SPIRV-Cross from the SPIR-V. `build_shaders.py` writes one
+shader pack per format; the client loads it at run time from `<working directory>/shaders`.
 
 | File | Content |
 |---|---|
@@ -12,8 +12,10 @@ from `<working directory>/shaders`.
 | `ff_uber.hlsl` | `VSMain`, `PSMain` and the post-processing pixel shaders |
 | `build_shaders.py` | compiles all variants and writes the pack |
 
-    python3 build_shaders.py --out <folder> [--formats dxil,spirv,msl] [--dxc ...] [--glslang ...] [--spirv-cross ...]
+    python3 build_shaders.py --out <folder> [--formats dxil,spirv,msl,glsl] [--dxc ...] [--glslang ...] [--spirv-cross ...]
 
+For GLSL the vertex shaders negate y and move depth from 0..1 to -1..1, so every render target keeps the Direct3D
+row order (top row first); the varyings are renamed `v<location>` because GLSL ES 3.00 matches them by name.
 A format whose compiler is missing is skipped with a message. glslang and SPIRV-Cross are build tools only; nothing of
 them is linked into the client.
 

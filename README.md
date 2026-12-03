@@ -13,7 +13,7 @@ nobody has built or run it there yet.
 | `server-native/stack/` – `stackctl`, a process and MariaDB supervisor (Python 3, standard library only) | tested | tested | implemented (stop event, Ctrl+Break, job objects, database over TCP); not verified |
 | `reference/2.2.16/` – one worked server adaptation: file list, six small engine edits as patches, replacement files, `prepare_source.py` | scripts tested; patches checked against the release files they target | not verified | not verified |
 | `client-native/platform`, `client-native/wincompat` – platform layer (Win32 and SDL3 backends) and Windows compatibility headers for macOS and Linux | built in a full client, offline tests, `platform-demo` self test | built, offline tests, `platform-demo` self test (Ubuntu 24.04 arm64, SDL dummy video driver) | platform layer (Win32 backend) built with MSVC x64; SDL3 backend and wincompat tests not verified |
-| `client-native/render` – render hardware interface with SDL3 GPU (Metal, Vulkan, Direct3D 12) and Direct3D 11 backends, a Direct3D 9 bridge, the fixed-function uber-shader and its shader pack tool | built in a full client, translator test | built, translator test (Ubuntu 24.04 arm64; no GPU run) | Direct3D 11 backend built with MSVC x64, translator test passes; SDL3 GPU not verified |
+| `client-native/render` – render hardware interface with SDL3 GPU (Metal, Vulkan, Direct3D 12), Direct3D 11 and GLES3 (OpenGL ES 3.0, WebGL2) backends, a Direct3D 9 bridge, the fixed-function uber-shader and its shader pack tool | built in a full client, translator test; GLES3 end-to-end test in Chrome (WebGL2), same image as SDL3 GPU on Metal | built, translator test (Ubuntu 24.04 arm64; no GPU run) | Direct3D 11 backend built with MSVC x64, translator test passes; SDL3 GPU not verified |
 | `client-native/python27` – build script for the embedded Python 2.7.17 as a static library from the unchanged python.org release, with a self test of the built-in modules | built, self test passes, linked into a full client | built, self test passes (Ubuntu 24.04 and Debian 13, arm64) | not supported (use the release's `PCbuild`) |
 | `client-native/audio` – sound engine on miniaudio with Ogg Vorbis and Ogg Opus | built in a full client | built (Ubuntu 24.04 arm64) | not verified |
 | `client-native/trees` – SpeedTreeRT Lite on converted `.m2tree` files and the converter | built with your own SpeedTreeRT header; off by default | not verified | converter needs the SpeedTreeRT SDK |
@@ -48,6 +48,8 @@ tests/run_all.sh
 
 This runs the tests of `stackctl` and the reference scripts (Python 3.12 or later) and, when CMake is installed, builds
 the server core and runs its self test. See `server-native/stack/README.md` for the commands and the configuration file.
+`docs/server-setup.md` goes from a fresh macOS, Linux or Windows machine to a running demo stack; `docs/troubleshooting.md`
+lists messages and what to do.
 The offline tests of the client side need no third-party library:
 
 ```

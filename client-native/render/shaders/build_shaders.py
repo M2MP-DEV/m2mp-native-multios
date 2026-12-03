@@ -3,12 +3,15 @@
 """Compiles the fixed-function uber-shader variants for the SDL3 GPU backend
 into one shader pack per format.
 
-  python3 build_shaders.py --out <folder> [--formats dxil,spirv,msl]
+  python3 build_shaders.py --out <folder> [--formats dxil,spirv,msl,glsl]
 
 Formats and tools:
   dxil   dxc (Windows SDK or DXC release), shader model 6.0 -> D3D12
   spirv  glslang (HLSL front end, combined samplers via FF_SPIRV) -> Vulkan
   msl    SPIRV-Cross from the SPIR-V above (--msl-decoration-binding) -> Metal
+  glsl   SPIRV-Cross from the SPIR-V above, GLSL ES 3.00 -> GLES3 backend (WebGL2).
+         Vertex shaders negate y and map depth to -1..1 (GLES3Device.h, "orientation");
+         varyings are renamed v<location> so both stages match by name.
 Tools are looked up in PATH, then --dxc/--glslang/--spirv-cross. A format whose
 tool is missing is skipped with a message; dxil is enough for D3D12 on Windows.
 
@@ -21,7 +24,7 @@ Sun shadows (m2mp): receivers FF_SHADOW = vertex key 0x100 | layout id (no RHW),
 pixel key 32 + stage count (4 samplers, slot 3 the shadow atlas, 3 uniform
 buffers); the caster's pixel shader is key 48.
 
-Pack layout (little endian), read by RHI/SDL3GPU/ShaderPack.cpp:
+Pack layout (little endian), read by SDL3GPU/SDLGPUDevice.cpp and GLES3/GLES3Device.cpp:
   "M2SH" u32 version=1 u32 count
   count x { u32 key, u8 stage (0 vertex, 1 pixel), u8 format (rhi::ShaderFormat),
             u8 samplers, u8 uniformBuffers, char entry[16], u32 offset, u32 size }
@@ -31,7 +34,7 @@ import argparse, concurrent.futures, os, shutil, struct, subprocess, sys, tempfi
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SRC = os.path.join(HERE, 'ff_uber.hlsl')
-FORMAT_ID = {'dxbc': 0, 'dxil': 1, 'spirv': 2, 'msl': 3, 'metallib': 4}
+FORMAT_ID = {'dxbc': 0, 'dxil': 1, 'spirv': 2, 'msl': 3, 'metallib': 4, 'glsl': 5}
 VERSION = 1
 
 def vs_variants():
@@ -104,6 +107,21 @@ def compile_msl(spvc, spv_path, var, tmp):
     run([spvc, spv_path, '--msl', '--msl-version', '20100', '--msl-decoration-binding', '--output', out])
     return open(out, 'rb').read(), entry
 
+def compile_glsl(spvc, spv_path, var, tmp):
+    key, stage, defs, entry = var[:4]
+    out = os.path.join(tmp, 'glsl_%d_%d.glsl' % (stage, key))
+    cmd = [spvc, spv_path, '--es', '--version', '300', '--output', out]
+    io = 'out' if stage == 0 else 'in'
+    for loc in range(16):
+        cmd += ['--rename-interface-variable', io, str(loc), 'v%d' % loc]
+    if stage == 0:
+        cmd += ['--flip-vert-y', '--fixup-clipspace']
+    run(cmd)
+    src = open(out, 'rb').read()
+    # full precision as on the other backends (WebGL2 always has highp in pixel shaders)
+    src = src.replace(b'precision mediump float;', b'precision highp float;')
+    return src, 'main'
+
 def write_pack(path, items, fmt):
     header = struct.pack('<4sII', b'M2SH', VERSION, len(items))
     entry_size = 4 + 4 + 16 + 8
@@ -118,7 +136,7 @@ def write_pack(path, items, fmt):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--out', required=True)
-    ap.add_argument('--formats', default='dxil,spirv,msl')
+    ap.add_argument('--formats', default='dxil,spirv,msl,glsl')
     ap.add_argument('--dxc'); ap.add_argument('--glslang'); ap.add_argument('--spirv-cross')
     a = ap.parse_args()
     os.makedirs(a.out, exist_ok=True)
@@ -128,12 +146,13 @@ def main():
         'dxil': find_tool('dxc', a.dxc, sdk_dxc()),
         'spirv': find_tool('glslangValidator', a.glslang) or find_tool('glslang', a.glslang),
         'msl': find_tool('spirv-cross', a.spirv_cross),
+        'glsl': find_tool('spirv-cross', a.spirv_cross),
     }
     tmp = tempfile.mkdtemp(prefix='m2sh_')
     ok = True
     with concurrent.futures.ThreadPoolExecutor(max_workers=os.cpu_count() or 4) as pool:
         for fmt in fmts:
-            if not tools.get(fmt) or (fmt == 'msl' and not tools.get('spirv')):
+            if not tools.get(fmt) or (fmt in ('msl', 'glsl') and not tools.get('spirv')):
                 print('skip %s: tool not found' % fmt)
                 continue
             def one(v, fmt=fmt):
@@ -144,6 +163,8 @@ def main():
                 spv = os.path.join(tmp, 'spv_%d_%d.spv' % (v[1], v[0]))
                 if not os.path.isfile(spv):
                     compile_spirv(tools['spirv'], v, tmp)
+                if fmt == 'glsl':
+                    return compile_glsl(tools['glsl'], spv, v, tmp)
                 return compile_msl(tools['msl'], spv, v, tmp)
             try:
                 res = list(pool.map(one, variants))

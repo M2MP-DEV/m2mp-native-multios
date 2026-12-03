@@ -2,7 +2,7 @@
 # Integrate the server core into your source
 
 How to build a game server of the classic engine family (`game`, `db`) on macOS and Linux with the m2native server core and run it with
-`stackctl`. You bring the server source; this repository contains none. Every step has four parts: what it does, where
+`stackctl`. Set up the tools first and try the demo stack as in `server-setup.md`. You bring the server source; this repository contains none. Every step has four parts: what it does, where
 in your source it goes, how (a call into the core), and a check.
 
 The steps were followed on a foreign server source of this engine family (a scratch copy, treated as unknown) up to a linked `game` and `db` on macOS arm64. Section "What was verified" says what that covers.
@@ -255,6 +255,8 @@ arm64 with the core aliases on; the `nm` check above passed; `scan_source.py` fo
 `packed` hits (step W1). Not done: starting the servers, a login, W1 edits and a Linux build.
 
 ## Problems and what to do
+
+Messages of `stackctl` and of the private database are in `troubleshooting.md`; this table covers the adaptation.
 
 | Message | Cause | Remedy |
 |---|---|---|

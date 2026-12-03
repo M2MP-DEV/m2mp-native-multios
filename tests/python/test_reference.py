@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""Tests of fetch_base.py and prepare_source.py on small synthetic trees (no foreign code)."""
+"""Tests of fetch_base.py and prepare_source.py on small synthetic trees (no foreign code), server and client."""
 import hashlib
 import os
 import shutil
@@ -18,6 +18,7 @@ import prepare_source  # noqa: E402
 from refcommon import RefError, read_base_tsv, read_checksums, safe_extract_zip  # noqa: E402
 
 REAL_REFERENCE = os.path.normpath(os.path.join(HERE, "..", "..", "reference", "2.2.16"))
+REAL_CLIENT_REFERENCE = os.path.normpath(os.path.join(HERE, "..", "..", "reference", "ms59-client"))
 UPDATE_ROOT = "linux-port/docker/game/src/server"
 HAVE_PATCH = shutil.which("patch") is not None
 
@@ -152,6 +153,62 @@ class PrepareTests(Fixture):
         self.assertFalse(os.path.exists(out))
 
 
+@unittest.skipUnless(HAVE_PATCH, "patch not installed")
+class ClientPrepareTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        t = self.tmp
+        # a client package: the source folder sits a few levels down, as in an extracted archive
+        self.pkg = os.path.join(t, "pkg")
+        self.client = os.path.join(self.pkg, "game_client", "Srcs", "Client")
+        write(os.path.join(self.client, "UserInterface", "UserInterface.cpp"), b"entry\r\nloop\r\nend\r\n")
+        write(os.path.join(self.client, "EterLib", "Net.cpp"), b"net\n")
+        self.ref = os.path.join(t, "ref")
+        write(os.path.join(self.ref, "patches", "client", "EC2-test.patch"),
+              b"--- a/UserInterface/UserInterface.cpp\n+++ b/UserInterface/UserInterface.cpp\n@@ -1,3 +1,3 @@\n entry\n-loop\n+run()\n end\n")
+        write(os.path.join(self.ref, "cmake", "client-files.cmake"), b"# list\n")
+        self.write_checksums(sha(b"entry\nloop\nend\n"))
+
+    def write_checksums(self, h):
+        write(os.path.join(self.ref, "files.sha256.tsv"), ("# test\n%s  UserInterface/UserInterface.cpp\n" % h).encode())
+
+    def run_prepare(self, *extra):
+        out = os.path.join(self.tmp, "out")
+        return out, prepare_source.main(["--client", self.pkg, "--out", out, "--client-reference", self.ref] + list(extra))
+
+    def test_find_client_dir(self):
+        self.assertEqual(prepare_source.find_client_dir(self.pkg), self.client)
+        with self.assertRaises(RefError):
+            prepare_source.find_client_dir(os.path.join(self.client, "EterLib"))
+
+    def test_prepare_client(self):
+        out, rc = self.run_prepare()
+        self.assertEqual(rc, 0)
+        with open(os.path.join(out, "client", "UserInterface", "UserInterface.cpp"), "rb") as f:
+            self.assertEqual(f.read(), b"entry\r\nrun()\r\nend\r\n")
+        self.assertTrue(os.path.isfile(os.path.join(out, "m2native-reference-client", "cmake", "client-files.cmake")))
+        with open(os.path.join(out, "PREPARED-client.txt"), encoding="utf-8") as f:
+            self.assertIn("EC2-test.patch", f.read())
+
+    def test_wrong_base_is_refused(self):
+        self.write_checksums("0" * 64)
+        self.assertEqual(self.run_prepare()[1], 1)
+
+    def test_out_must_be_empty(self):
+        write(os.path.join(self.tmp, "out", "x"), b"x")
+        self.assertEqual(self.run_prepare()[1], 1)
+
+    def test_dry_run_removes_output(self):
+        out, rc = self.run_prepare("--dry-run")
+        self.assertEqual(rc, 0)
+        self.assertFalse(os.path.exists(out))
+
+    def test_base_or_client_required(self):
+        with self.assertRaises(SystemExit):
+            prepare_source.main(["--out", os.path.join(self.tmp, "out")])
+
+
 class RealReferenceTests(unittest.TestCase):
     def test_checksum_file_and_patch_targets(self):
         checks = read_checksums(os.path.join(REAL_REFERENCE, "files.sha256.tsv"))
@@ -159,6 +216,18 @@ class RealReferenceTests(unittest.TestCase):
         names = sorted(os.listdir(patch_dir))
         self.assertTrue(names)
         for name in names:
+            for rel in prepare_source.patch_targets(os.path.join(patch_dir, name)):
+                self.assertIn(rel, checks, "%s touches %s without a checksum entry" % (name, rel))
+
+    def test_client_reference(self):
+        base = read_base_tsv(os.path.join(REAL_CLIENT_REFERENCE, "base.tsv"))
+        row = base["martysama-5.9-client"]
+        self.assertEqual(row["kind"], "byo")
+        self.assertRegex(row["sha256"], "^[0-9a-f]{64}$")
+        checks = read_checksums(os.path.join(REAL_CLIENT_REFERENCE, "files.sha256.tsv"))
+        self.assertIn("UserInterface/UserInterface.cpp", checks)
+        patch_dir = os.path.join(REAL_CLIENT_REFERENCE, "patches", "client")
+        for name in sorted(os.listdir(patch_dir)) if os.path.isdir(patch_dir) else []:
             for rel in prepare_source.patch_targets(os.path.join(patch_dir, name)):
                 self.assertIn(rel, checks, "%s touches %s without a checksum entry" % (name, rel))
 

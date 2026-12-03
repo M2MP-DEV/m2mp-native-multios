@@ -28,6 +28,14 @@ def connection(socket, port):
     return ["--protocol=socket", f"--socket={socket}"], [f"socket={socket}"]
 
 
+def socket_path_limit():
+    """The longest socket path the system takes (sun_path less its closing NUL: 104 bytes on macOS and the BSDs, 108 on
+    Linux); None on Windows, where the database has no socket."""
+    if WINDOWS:
+        return None
+    return 107 if sys.platform.startswith("linux") else 103
+
+
 def extra_root_hosts():
     """Hosts root logs in from besides localhost. Windows clients come over TCP from 127.0.0.1, which with
     skip-name-resolve is its own account."""

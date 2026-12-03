@@ -67,8 +67,7 @@ guide describes the calls.
 
 ## Client
 
-Blocked. A reference for the client integration points needs a public client source for 2.2.16. The release of the
-overlay repository offers the client update archive 2.0.34 (96 342 920 bytes, SHA-256
-`ebdb2d03...0620`); its contents are eight files: two pack archives with index files, the client executable, a batch
-and a PowerShell script and a text file. It contains no C++ source, no project files and no headers. Without
-a client source there is no base to patch, so no client reference patches are provided and none are invented here.
+The 2.2.16 line has no public client source. The release of the overlay repository offers the client update archive
+2.0.34 (96 342 920 bytes, SHA-256 `ebdb2d03...0620`); its contents are eight files: two pack archives with index files,
+the client executable, a batch and a PowerShell script and a text file, with no C++ source, project files or headers.
+The client reference therefore targets a client source you bring yourself: `reference/ms59-client/`.

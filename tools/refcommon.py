@@ -6,6 +6,7 @@ import sys
 import zipfile
 
 DEFAULT_REFERENCE = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "reference", "2.2.16"))
+DEFAULT_CLIENT_REFERENCE = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "reference", "ms59-client"))
 ENGINE_REVISION = "41023"
 
 
